@@ -72,6 +72,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Stamp the release version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: echo "$VERSION" > src/workerd/io/release-version.txt
+
       - name: Report runner resources
         shell: bash
         run: |
@@ -116,10 +122,12 @@ jobs:
 
       - name: Verify binary
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           test "$RUNNER_ARCH" = "${{ matrix.runner-arch }}"
           file bazel-bin/src/workerd/server/workerd
-          bazel-bin/src/workerd/server/workerd --version
+          bazel-bin/src/workerd/server/workerd --version | tee /dev/stderr | grep -F "workerd $VERSION"
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
