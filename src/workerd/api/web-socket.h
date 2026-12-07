@@ -695,6 +695,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
 
       kj::Maybe<Hibernatable&> getIfHibernatable();
       kj::Array<kj::StringPtr> getHibernatableTags();
+      kj::Array<kj::String> takeHibernatableTags();
 
       // Transitions our Hibernatable websocket to a "Releasing" state. The websocket will
       // transition to `Released` when convenient.
@@ -742,7 +743,11 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     kj::Canceler canceler;
   };
 
-  struct Released {};
+  struct Released {
+    // Set when a hibernatable websocket is released while its close or error event is being
+    // delivered, so that the handler can still read the tags.
+    kj::Maybe<kj::Array<kj::String>> hibernatableTags;
+  };
   using NativeState =
       kj::OneOf<AwaitingConnection, AwaitingAcceptanceOrCoupling, Accepted, Released>;
   friend kj::StringPtr KJ_STRINGIFY(const NativeState&);

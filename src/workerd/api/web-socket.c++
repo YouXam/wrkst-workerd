@@ -1551,12 +1551,21 @@ void LegacyWebSocketAdapter::tryReleaseNative(jsg::Lock& js) {
   auto& native = *farNative;
   if ((native.closedOutgoing || native.outgoingAborted) && !native.isPumping) {
     // Native WebSocket no longer needed; release.
-    KJ_ASSERT(native.state.is<Accepted>());
-    native.state.init<Released>();
+    auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+    kj::Maybe<kj::Array<kj::String>> tags;
+    if (accepted.ws.isAwaitingRelease()) {
+      tags = accepted.ws.takeHibernatableTags();
+    }
+    native.state.init<Released>(Released{.hibernatableTags = kj::mv(tags)});
   }
 }
 
 kj::Array<kj::StringPtr> LegacyWebSocketAdapter::getHibernatableTags() {
+  KJ_IF_SOME(released, farNative->state.tryGet<Released>()) {
+    KJ_IF_SOME(tags, released.hibernatableTags) {
+      return KJ_MAP(tag, tags) -> kj::StringPtr { return tag; };
+    }
+  }
   auto& accepted = JSG_REQUIRE_NONNULL(farNative->state.tryGet<Accepted>(), Error,
       "you must call 'acceptWebSocket()' before attempting to access the tags of a WebSocket.");
   JSG_REQUIRE(accepted.isHibernatable(), Error, "only hibernatable websockets can have tags.");
@@ -1789,6 +1798,7 @@ void LegacyWebSocketAdapter::initiateHibernatableRelease(
         "tried to initiate hibernatable release but websocket wasn't hibernatable");
     state.ws.initiateHibernatableRelease(js, kj::mv(tags), releaseState);
     farNative->closedIncoming = true;
+    tryReleaseNative(js);
   } else {
     KJ_LOG(WARNING, "Unexpected Hibernatable WebSocket state on release", farNative->state);
   }
@@ -1882,6 +1892,10 @@ kj::Array<kj::StringPtr> LegacyWebSocketAdapter::Accepted::WrappedWebSocket::get
     result[i] = tags[i];
   }
   return result;
+}
+
+kj::Array<kj::String> LegacyWebSocketAdapter::Accepted::WrappedWebSocket::takeHibernatableTags() {
+  return kj::mv(KJ_REQUIRE_NONNULL(inner.tryGet<Hibernatable>()).tags);
 }
 
 void LegacyWebSocketAdapter::Accepted::WrappedWebSocket::initiateHibernatableRelease(
