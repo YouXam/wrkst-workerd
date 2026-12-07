@@ -1,11 +1,48 @@
 #!/usr/bin/env node
 'use strict';
 
+const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const { binaryPath } = require('../lib/platform');
 
-const child = spawn(binaryPath(), process.argv.slice(2), {
-  stdio: 'inherit',
+// 'inherit' only covers stdin, stdout, and stderr, so also pass through the
+// open descriptors named by `--control-fd=3`, `--socket-fd http=4`, or
+// `-wShttp=5` (`-b` and `-w` are the only flags that can precede `-S` in a
+// bundle without taking it as their value). Anything else, including closed
+// descriptors, is left for workerd to report.
+function stdioFor(args) {
+  const fds = new Set();
+  for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+    const match =
+      /^(--control-fd|--socket-fd|-[bw]*S)(?:=(.*))?$/.exec(args[i]) ??
+      /^(-[bw]*S)(.+)$/.exec(args[i]);
+    if (!match) continue;
+    const value = match[2] ?? args[++i] ?? '';
+    const fd = (
+      match[1] === '--control-fd' ? /^\+?(\d+)$/ : /^[^=]*=\+?(\d+)$/
+    ).exec(value)?.[1];
+    if (fd !== undefined && Number(fd) > 2 && isOpen(Number(fd)))
+      fds.add(Number(fd));
+  }
+  // Node renumbers sparse stdio arrays, so fill every slot up to the highest
+  // forwarded descriptor.
+  return Array.from({ length: Math.max(2, ...fds) + 1 }, (_, fd) =>
+    fd < 3 ? 'inherit' : fds.has(fd) ? fd : 'ignore'
+  );
+}
+
+function isOpen(fd) {
+  try {
+    fs.fstatSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const args = process.argv.slice(2);
+const child = spawn(binaryPath(), args, {
+  stdio: stdioFor(args),
 });
 
 const signalHandlers = new Map();
