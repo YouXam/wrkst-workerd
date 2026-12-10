@@ -6154,6 +6154,48 @@ KJ_TEST("Server: external server") {
   conn.recvHttp200("OK");
 }
 
+KJ_TEST("Server: an injected removal beats an earlier edit of the same header") {
+  TestServer test(R"((
+    services = [
+      ( name = "ext",
+        external = (
+          address = "ext-addr",
+          http = (
+            forwardedProtoHeader = "X-Proto",
+            injectRequestHeaders = [(name = "X-Proto")]
+          )
+        )
+      )
+    ],
+    sockets = [
+      (name = "main", address = "test-addr", service = "ext")
+    ]
+  ))"_kj);
+
+  test.start();
+
+  auto conn = test.connect("test-addr");
+  conn.sendHttpGet("/path");
+
+  {
+    auto subreq = test.receiveSubrequest("ext-addr");
+    // The forwarded-proto edit sets X-Proto; the injected edit, applied after it, removes it.
+    subreq.recv(R"(
+      GET /path HTTP/1.1
+      Host: foo
+
+    )"_blockquote);
+    subreq.send(R"(
+      HTTP/1.1 200 OK
+      Content-Length: 2
+      Content-Type: text/plain;charset=UTF-8
+
+      OK)"_blockquote);
+  }
+
+  conn.recvHttp200("OK");
+}
+
 KJ_TEST("Server: external server reuses its connection") {
   TestServer test(R"((
     services = [

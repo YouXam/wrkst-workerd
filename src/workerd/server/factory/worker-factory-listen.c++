@@ -209,16 +209,49 @@ kj::Own<kj::HttpHeaders> edit_headers(const kj::HttpHeaderTable& table,
     const kj::HttpHeaders& headers,
     ::rust::Slice<const HeaderEdit> edits,
     ::rust::Slice<const HeaderEdit> injected) {
-  auto edited = kj::heap(headers.clone());
-  for (auto slice: {edits, injected}) {
-    for (auto& edit: resolveEdits(table, slice)) {
+  auto editList = resolveEdits(table, edits);
+  auto injectedList = resolveEdits(table, injected);
+  kj::ArrayPtr<const Edit> lists[] = {editList, injectedList};
+
+  // The edits apply in order, the last one naming a header winning.
+  auto apply = [](kj::HttpHeaders& out, kj::ArrayPtr<const Edit> list) {
+    for (auto& edit: list) {
       KJ_IF_SOME(value, edit.value) {
-        edited->set(edit.id, kj::mv(value));
+        out.set(edit.id, kj::str(value));
       } else {
-        edited->unset(edit.id);
+        out.unset(edit.id);
       }
     }
+  };
+
+  bool removes = false;
+  for (auto list: lists) {
+    for (auto& edit: list) {
+      if (edit.value == kj::none) removes = true;
+    }
   }
+  if (!removes) {
+    auto edited = kj::heap(headers.clone());
+    for (auto list: lists) apply(*edited, list);
+    return edited;
+  }
+
+  // A header being removed is dropped wherever it appears: kj keeps a duplicate that cannot be
+  // comma-joined (Set-Cookie) outside the indexed slot, where `unset()` does not reach it, so the
+  // headers are rebuilt rather than edited in place. The edits then apply to the rebuild in order,
+  // as they would have one by one.
+  auto edited = kj::heap<kj::HttpHeaders>(table);
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    KJ_IF_SOME(id, table.stringToId(name)) {
+      for (auto list: lists) {
+        for (auto& edit: list) {
+          if (edit.value == kj::none && edit.id == id) return;
+        }
+      }
+    }
+    edited->add(kj::str(name), kj::str(value));
+  });
+  for (auto list: lists) apply(*edited, list);
   return edited;
 }
 
