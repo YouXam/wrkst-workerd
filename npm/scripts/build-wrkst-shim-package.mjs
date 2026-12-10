@@ -24,3 +24,7 @@ fs.copyFileSync(
   path.join('src', 'workerd', 'server', 'workerd.capnp'),
   path.join(schemaDirectory, 'workerd.capnp')
 );
+fs.copyFileSync(
+  path.join('src', 'workerd', 'server', 'workerd-admin.capnp'),
+  path.join(schemaDirectory, 'workerd-admin.capnp')
+);

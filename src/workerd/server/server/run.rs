@@ -74,6 +74,12 @@ pub struct RunOptions {
     pub inspector: Option<String>,
     /// `--control-fd`: where the `listen` events go, one JSON object per line.
     pub control: Option<std::fs::File>,
+    /// `--admin-fd`: the connected Unix stream socket the admin RPC is served on, as the
+    /// descriptor duplicated for the server to own.
+    pub admin: Option<socket2::Socket>,
+    /// The admin RPC's stream, as a host that built one hands it over (the in-process server).
+    /// Takes precedence over `admin`, which only the command line sets.
+    pub admin_stream: Option<kj_rs::KjOwn<kj::io::AsyncIoStream>>,
     /// `--debug-port`.
     pub debug_port: Option<String>,
     /// Where `serve` tells a person each socket's URL, unless a tool reads `--control-fd`.
@@ -137,6 +143,19 @@ impl Control {
 
 /// The server's listener futures; each ends when the server has drained, or fails fatally.
 type Listeners = FuturesUnordered<LocalBoxFuture<'static, Result<()>>>;
+
+/// The `--admin-fd` socket as kj drives it: nonblocking, and registered with the loop's tokio
+/// runtime, which is the thread this runs on.
+#[cfg(unix)]
+fn admin_stream(socket: socket2::Socket) -> Result<kj_rs::KjOwn<kj::io::AsyncIoStream>> {
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| kj::failed!("--admin-fd: {e}"))?;
+    let stream = std::os::unix::net::UnixStream::from(socket);
+    let stream =
+        tokio::net::UnixStream::from_std(stream).map_err(|e| kj::failed!("--admin-fd: {e}"))?;
+    Ok(kj_hyper::into_kj_stream(stream))
+}
 
 /// Everything set up before either command diverges: the graph, the listeners, the drain
 /// signal.
@@ -231,6 +250,23 @@ async fn start(
             Rc::clone(&context),
             listener,
         )));
+    }
+    // The admin channel answers on this loop, as a socket's requests do: a caller that waits on
+    // it learns how long the event loop takes to get to it.
+    let admin = match options.admin_stream.take() {
+        Some(stream) => Some(stream),
+        #[cfg(unix)]
+        None => options.admin.take().map(admin_stream).transpose()?,
+        #[cfg(not(unix))]
+        None => None,
+    };
+    if let Some(stream) = admin {
+        let held = Rc::clone(&factory);
+        factory.spawn_detached(async move {
+            if let Err(error) = ffi::factory_accept_admin(held.raw(), stream).await {
+                tracing::warn!("admin channel: {error}");
+            }
+        });
     }
     if let Some(started) = options.started.take() {
         // The host reaches an embedded server through its own channels too, so the server serves

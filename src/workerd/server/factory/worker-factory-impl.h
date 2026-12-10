@@ -15,6 +15,7 @@
 #include <workerd/server/container-client.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/server/bridge.rs.h>
+#include <workerd/server/workerd-admin.capnp.h>
 #include <workerd/server/workerd.capnp.h>
 
 #include <capnp/rpc-twoparty.h>
@@ -278,6 +279,18 @@ class WorkerdDebugPortImpl final: public rpc::WorkerdDebugPort::Server {
  private:
   ::rust::Box<ServerHandle> server;
   capnp::HttpOverCapnpFactory& httpOverCapnpFactory;
+};
+
+// The admin channel: process control for the program that started this one (--admin-fd). Every
+// answer comes from the server, looked up through the handle.
+class WorkerdAdminImpl final: public admin::WorkerdAdmin::Server {
+ public:
+  explicit WorkerdAdminImpl(::rust::Box<ServerHandle> server);
+
+  kj::Promise<void> stats(StatsContext context) override;
+
+ private:
+  ::rust::Box<ServerHandle> server;
 };
 
 // Trims the name off a durable id longer than production keeps (1024 bytes).

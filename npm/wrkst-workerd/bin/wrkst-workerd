@@ -6,20 +6,23 @@ const { spawn } = require('node:child_process');
 const { binaryPath } = require('../lib/platform');
 
 // 'inherit' only covers stdin, stdout, and stderr, so also pass through the
-// open descriptors named by `--control-fd=3`, `--socket-fd http=4`, or
-// `-wShttp=5` (`-b` and `-w` are the only flags that can precede `-S` in a
-// bundle without taking it as their value). Anything else, including closed
-// descriptors, is left for workerd to report.
+// open descriptors named by `--control-fd=3`, `--admin-fd=4`,
+// `--socket-fd http=5`, or `-wShttp=6` (`-b` and `-w` are the only flags that
+// can precede `-S` in a bundle without taking it as their value). Anything
+// else, including closed descriptors, is left for workerd to report.
 function stdioFor(args) {
   const fds = new Set();
   for (let i = 0; i < args.length && args[i] !== '--'; i++) {
     const match =
-      /^(--control-fd|--socket-fd|-[bw]*S)(?:=(.*))?$/.exec(args[i]) ??
-      /^(-[bw]*S)(.+)$/.exec(args[i]);
+      /^(--control-fd|--admin-fd|--socket-fd|-[bw]*S)(?:=(.*))?$/.exec(
+        args[i]
+      ) ?? /^(-[bw]*S)(.+)$/.exec(args[i]);
     if (!match) continue;
     const value = match[2] ?? args[++i] ?? '';
     const fd = (
-      match[1] === '--control-fd' ? /^\+?(\d+)$/ : /^[^=]*=\+?(\d+)$/
+      match[1] === '--control-fd' || match[1] === '--admin-fd'
+        ? /^\+?(\d+)$/
+        : /^[^=]*=\+?(\d+)$/
     ).exec(value)?.[1];
     if (fd !== undefined && Number(fd) > 2 && isOpen(Number(fd)))
       fds.add(Number(fd));

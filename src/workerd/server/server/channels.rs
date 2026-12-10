@@ -254,6 +254,11 @@ impl ServerHandle {
             .upgrade()
             .ok_or_else(|| kj::disconnected!("the server is shutting down"))
     }
+    pub(crate) fn worker_service_count(&self) -> u32 {
+        self.0
+            .upgrade()
+            .map_or(0, |server| server.worker_service_count())
+    }
 }
 
 impl WorkerInterfaceList {

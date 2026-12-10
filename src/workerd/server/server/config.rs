@@ -687,6 +687,11 @@ impl Server {
             .filter_map(|(name, service)| Some((name.as_str(), service.as_worker()?)))
     }
 
+    /// The admin channel's `stats()`: how many of the services are Workers.
+    pub fn worker_service_count(&self) -> u32 {
+        u32::try_from(self.workers().count()).unwrap_or(u32::MAX)
+    }
+
     /// The channel to the default entrypoint of the service `name`, if it is a Worker: what a
     /// `workerRouter` forwards to. Looked up per request, since a Worker may be added to the graph
     /// while it serves.

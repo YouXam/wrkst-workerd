@@ -444,6 +444,11 @@ kj::Promise<void> factory_accept_bootstrap(const WorkerFactory& factory,
     ::rust::Box<SubrequestChannel> target);
 kj::Promise<void> factory_accept_debug_port(
     const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream);
+// Serves the admin RPC interface (`--admin-fd`): process control for the program that started
+// this one. Answers on the server's own event loop, so a caller that waits on it sees it only
+// when the loop is free, as a request would.
+kj::Promise<void> factory_accept_admin(
+    const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream);
 kj::Promise<void> factory_accept_cluster_peer(const WorkerFactory& factory,
     kj::Own<kj::AsyncIoStream> stream,
     ::rust::Box<PeerSession> session,

@@ -17,6 +17,7 @@ const expectedFiles = {
     'install.js',
     'lib/platform.js',
     'package.json',
+    'workerd/server/workerd-admin.capnp',
     'workerd/server/workerd.capnp',
   ],
   '@wrkst/workerd-darwin-arm64': ['bin/wrkst-workerd', 'package.json'],

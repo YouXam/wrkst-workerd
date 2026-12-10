@@ -6,6 +6,7 @@
 #include <workerd/jsg/setup.h>
 #include <workerd/server/factory/worker-factory.h>
 #include <workerd/server/server/bridge.rs.h>
+#include <workerd/server/workerd-admin.capnp.h>
 #include <workerd/server/workerd.capnp.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/capnp-mock.h>
@@ -442,6 +443,10 @@ class Server: public kj::PtrTarget {
   void enableDebugPort(kj::String addr) {
     debugPort = kj::str("loopback:", addr);
   }
+  // Serves the admin RPC on `stream`, as `--admin-fd` would.
+  void enableAdmin(kj::Own<kj::AsyncIoStream> stream) {
+    adminStream = kj::mv(stream);
+  }
   // Marks `service` in the config as defined by cluster deployment `deployment`, as
   // `workerd serve` composes deployments into the config.
   void addDeploymentService(kj::StringPtr deployment, kj::StringPtr service) {
@@ -535,6 +540,7 @@ class Server: public kj::PtrTarget {
   kj::EntropySource& entropySource;
   kj::Own<WorkerFactory::Options> options = kj::heap<WorkerFactory::Options>();
   kj::String debugPort;
+  kj::Maybe<kj::Own<kj::AsyncIoStream>> adminStream;
   kj::Function<void(kj::String)> reportConfigError;
   kj::Function<void(kj::String)> reportConfigWarning;
   kj::Vector<std::pair<kj::String, kj::String>> deploymentServices;
@@ -554,6 +560,10 @@ class Server: public kj::PtrTarget {
         kj::arrayPtr(reinterpret_cast<const uint64_t*>(words.begin()), words.size())
             .as<kj_rs::RustCopy>());
     auto& started = *server.emplace(new_in_process_server(kj::mv(factory)));
+    KJ_IF_SOME(admin, adminStream) {
+      started.enable_admin(kj::mv(admin));
+      adminStream = kj::none;
+    }
     started.mock_internet();
     for (auto& [deployment, service]: deploymentServices) {
       started.add_deployment_service(deployment.asPtr().as<kj_rs::RustUncheckedUtf8>(),
@@ -1091,6 +1101,53 @@ KJ_TEST("Server: serve basic Service Worker") {
     Content-Length: 11
 
     Bad Request)"_blockquote);
+}
+
+KJ_TEST("Server: admin RPC reports worker service count") {
+  TestServer test(R"((
+    services = [
+      ( name = "first",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          serviceWorkerScript =
+              `addEventListener("fetch", event => {
+              `  event.respondWith(new Response("alive"));
+              `})
+        )
+      ),
+      ( name = "second",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          serviceWorkerScript =
+              `addEventListener("fetch", event => {
+              `  event.respondWith(new Response("second"));
+              `})
+        )
+      )
+    ],
+    sockets = [
+      (name = "main", address = "test-addr", service = "first")
+    ]
+  ))"_kj);
+
+  auto pipe = kj::newTwoWayPipe();
+  test.server.enableAdmin(kj::mv(pipe.ends[0]));
+  test.start();
+
+  {
+    auto clientStream = kj::mv(pipe.ends[1]);
+    capnp::TwoPartyClient client(*clientStream);
+    auto adminClient = client.bootstrap().castAs<admin::WorkerdAdmin>();
+
+    auto first = adminClient.statsRequest().send().wait(test.ws);
+    KJ_EXPECT(first.getWorkerServiceCount() == 2);
+    auto second = adminClient.statsRequest().send().wait(test.ws);
+    KJ_EXPECT(second.getWorkerServiceCount() == 2);
+  }
+
+  // Losing the admin client leaves the server serving.
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/", "alive");
 }
 
 KJ_TEST("Server: worker router dispatches by header") {

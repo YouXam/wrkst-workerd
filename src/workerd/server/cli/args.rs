@@ -211,6 +211,9 @@ pub struct ServeArgs {
     #[arg(long, value_name = "fd", value_parser = parse_control_fd)]
     pub control_fd: Option<u32>,
 
+    #[arg(long, value_name = "fd", value_parser = parse_admin_fd)]
+    pub admin_fd: Option<u32>,
+
     #[arg(long = "cluster-addr", value_name = "addr")]
     pub cluster_address: Option<String>,
 
@@ -494,6 +497,16 @@ fn parse_control_fd(param: &str) -> Result<u32, &'static str> {
     param
         .parse()
         .map_err(|_| "Output value must be a file descriptor (non-negative integer).")
+}
+
+/// `--admin-fd`: a descriptor number, which a negative or too large one cannot be.
+fn parse_admin_fd(param: &str) -> Result<u32, &'static str> {
+    let message = "Admin value must be a file descriptor (non-negative integer).";
+    let fd: u32 = param.parse().map_err(|_| message)?;
+    if i32::try_from(fd).is_err() {
+        return Err(message);
+    }
+    Ok(fd)
 }
 
 /// `<name>=<value>` options as a map, last value per name winning.

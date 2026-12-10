@@ -750,6 +750,12 @@ pub mod ffi {
             factory: &WorkerFactory,
             stream: KjOwn<AsyncIoStream>,
         ) -> Result<()>;
+        /// Serves the admin channel (`--admin-fd`): process control for the program that started
+        /// this one, answered on this loop. Resolves when the connection closes.
+        async fn factory_accept_admin(
+            factory: &WorkerFactory,
+            stream: KjOwn<AsyncIoStream>,
+        ) -> Result<()>;
         /// Serves a cluster peer's session: the debug port's interface, its `getActor` for
         /// clustered namespaces (`resolve_peer_actor`) and its `getEntrypoint` for the cluster's
         /// caches (`resolve_peer_cache`). Once `closing` fails, the session disconnects with its
@@ -960,6 +966,9 @@ pub mod ffi {
         type InProcessServer;
         fn new_in_process_server(factory: KjOwn<WorkerFactory>) -> Box<InProcessServer>;
         fn mock_internet(self: &InProcessServer);
+        /// The stream the admin channel answers on, as `--admin-fd` gives `serve` one. Called
+        /// before `run` or `start`.
+        fn enable_admin(self: &InProcessServer, stream: KjOwn<AsyncIoStream>);
         async unsafe fn run<'a>(self: &'a InProcessServer, debug_port: &'a str) -> Result<()>;
         async unsafe fn start<'a>(self: &'a InProcessServer) -> Result<()>;
         async unsafe fn test<'a>(
@@ -1037,6 +1046,8 @@ pub mod ffi {
         /// fails once the server is gone.
         type ServerHandle;
         fn server_clone(self: &ServerHandle) -> Box<ServerHandle>;
+        /// The admin channel's `stats()`: how many services are Workers.
+        fn worker_service_count(self: &ServerHandle) -> u32;
         fn resolve_entrypoint(
             self: &ServerHandle,
             service_name: &str,

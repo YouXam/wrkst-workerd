@@ -327,6 +327,8 @@ wd_capnp_library(
 
 wd_capnp_library(src = "log-schema.capnp")
 
+wd_capnp_library(src = "workerd-admin.capnp")
+
 wd_capnp_library(
     src = "channel-token.capnp",
     deps = [

@@ -107,6 +107,7 @@ macro_rules! tool_options {
         "\
 Tools:
       --control-fd <fd>              Write each socket's port to fd (JSON)
+      --admin-fd <fd>                Admin RPC on a connected Unix socket fd
       --debug-port <addr>            Full-access debug RPC, for Miniflare
 "
     };

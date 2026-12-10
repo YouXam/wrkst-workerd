@@ -23,6 +23,14 @@ pub enum Error {
     NotOpen,
     NotSocket,
     NotListening,
+    /// `--admin-fd`'s descriptor: not a connected `AF_UNIX` `SOCK_STREAM`.
+    NotConnectedUnixStream,
+    /// `--admin-fd` where the platform has no `AF_UNIX` streams to hand over.
+    #[cfg_attr(
+        unix,
+        expect(dead_code, reason = "only the Windows module answers this")
+    )]
+    Unsupported,
     Os(io::Error),
 }
 
@@ -32,6 +40,13 @@ impl fmt::Display for Error {
             Self::NotOpen => f.write_str("File descriptor is not open."),
             Self::NotSocket => f.write_str("File descriptor is not a socket."),
             Self::NotListening => f.write_str("Socket is not listening."),
+            Self::NotConnectedUnixStream => {
+                f.write_str("Admin value must be a connected Unix stream socket.")
+            }
+            Self::Unsupported => f.write_str(
+                "Admin value must be a connected Unix stream socket, which this platform cannot \
+                 hand over.",
+            ),
             Self::Os(error) => write!(f, "{error}"),
         }
     }
@@ -42,4 +57,5 @@ impl fmt::Display for Error {
 mod imp;
 
 pub use imp::InheritedSocket;
+pub use imp::admin_stream;
 pub use imp::control_file;

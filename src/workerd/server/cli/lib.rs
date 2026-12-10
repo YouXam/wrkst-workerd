@@ -706,6 +706,9 @@ fn serve_options<T: CommandFactory>(
     serve: args::ServeArgs,
     serve_or_test: &args::ServeOrTestArgs,
 ) -> (RunOptions, Vec<InheritedSocket>) {
+    if serve.admin_fd.is_some() && serve_or_test.watch {
+        usage_error::<T>("--admin-fd cannot be combined with --watch.".to_owned());
+    }
     if let Some(name) = args::socket_overridden_twice(&serve) {
         usage_error::<T>(format!(
             "socket '{name}' is given both --socket-addr and --socket-fd; use one"
@@ -733,10 +736,15 @@ fn serve_options<T: CommandFactory>(
         socket_fd::control_file(fd)
             .unwrap_or_else(|error| usage_error::<T>(format!("--control-fd={fd}: {error}")))
     });
+    let admin = serve.admin_fd.map(|fd| {
+        socket_fd::admin_stream(fd)
+            .unwrap_or_else(|error| usage_error::<T>(format!("--admin-fd={fd}: {error}")))
+    });
     let options = RunOptions {
         socket_addresses: args::override_map(serve.socket_addr_overrides),
         socket_fds,
         control,
+        admin,
         debug_port: serve.debug_port,
         cluster_address: serve.cluster_address,
         cluster_advertise: serve.cluster_advertise,

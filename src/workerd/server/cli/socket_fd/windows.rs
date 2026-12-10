@@ -50,6 +50,12 @@ pub fn control_file(fd: u32) -> io::Result<std::fs::File> {
     inherited.try_clone_to_owned().map(std::fs::File::from)
 }
 
+/// `--admin-fd`: Windows hands descriptors over as C runtime numbers whose sockets tokio cannot
+/// drive as streams, so the channel is not offered there.
+pub fn admin_stream(_fd: u32) -> Result<socket2::Socket, Error> {
+    Err(Error::Unsupported)
+}
+
 /// Whether the socket is listening, or `None` where the provider cannot say (the server finds out
 /// at the first `accept()`). `Error::NotSocket` if `fd` is not a socket, closed handles included.
 #[expect(clippy::expect_used, reason = "the size of an i32 fits an i32")]

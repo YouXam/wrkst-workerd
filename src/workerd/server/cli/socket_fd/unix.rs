@@ -63,6 +63,37 @@ pub fn control_file(fd: u32) -> io::Result<std::fs::File> {
     inherited.try_clone_to_owned().map(std::fs::File::from)
 }
 
+/// `--admin-fd`: a duplicate of the connected Unix stream socket the admin RPC is served on,
+/// checked to be one. The inherited descriptor stays open, as `--socket-fd`'s does, so a
+/// descriptor of another kind is only ever inspected.
+pub fn admin_stream(fd: u32) -> Result<socket2::Socket, Error> {
+    use std::os::fd::BorrowedFd;
+
+    let raw = i32::try_from(fd).map_err(|_| Error::NotConnectedUnixStream)?;
+    // SAFETY: borrowed for the checks and the duplication only, neither of which closes it.
+    let inherited = unsafe { BorrowedFd::borrow_raw(raw) };
+    let socket = socket2::SockRef::from(&inherited);
+    // SO_TYPE is answered by every socket, so the checks after it speak for sockets only.
+    let typing = socket.r#type().map_err(|_| Error::NotConnectedUnixStream)?;
+    if typing != socket2::Type::STREAM {
+        return Err(Error::NotConnectedUnixStream);
+    }
+    let domain = socket
+        .local_addr()
+        .map(|address| address.domain())
+        .map_err(|_| Error::NotConnectedUnixStream)?;
+    if domain != socket2::Domain::UNIX {
+        return Err(Error::NotConnectedUnixStream);
+    }
+    // A listening or otherwise unconnected socket has no peer to speak of.
+    socket
+        .peer_addr()
+        .map_err(|_| Error::NotConnectedUnixStream)?;
+    Ok(socket2::Socket::from(
+        inherited.try_clone_to_owned().map_err(Error::Os)?,
+    ))
+}
+
 /// Whether the socket is listening, or `None` where the OS cannot say (macOS has no
 /// `SO_ACCEPTCONN`; the server finds out at the first `accept()`).
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]

@@ -198,6 +198,24 @@ kj::Promise<void> factory_accept_debug_port(
 }
 
 // =======================================================================================
+// Admin channel
+
+WorkerdAdminImpl::WorkerdAdminImpl(::rust::Box<ServerHandle> server): server(kj::mv(server)) {}
+
+kj::Promise<void> WorkerdAdminImpl::stats(StatsContext context) {
+  context.getResults().setWorkerServiceCount(server->worker_service_count());
+  return kj::READY_NOW;
+}
+
+kj::Promise<void> factory_accept_admin(
+    const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream) {
+  auto& impl = factory.getImpl();
+  capnp::TwoPartyServer rpcServer(
+      admin::WorkerdAdmin::Client(kj::heap<WorkerdAdminImpl>(impl.getServer().server_clone())));
+  co_await rpcServer.accept(*stream);
+}
+
+// =======================================================================================
 // Cluster peers
 
 namespace {

@@ -68,6 +68,8 @@ pub struct InProcessServer {
     deployments: RefCell<Deployments>,
     /// The server [`Self::start`] started, while it runs.
     server: RefCell<Weak<Server>>,
+    /// The admin channel's stream, for the next run (as `--admin-fd` would give one).
+    admin: RefCell<Option<KjOwn<kj::io::AsyncIoStream>>>,
     /// Revokes the channels [`Self::service`] and [`Self::socket`] handed out.
     revoker: Revoker,
 }
@@ -88,6 +90,7 @@ pub fn new_in_process_server(factory: KjOwn<ffi::WorkerFactory>) -> Box<InProces
         listeners: RefCell::default(),
         deployments: RefCell::default(),
         server: RefCell::default(),
+        admin: RefCell::default(),
         revoker: Revoker::default(),
     })
 }
@@ -154,6 +157,12 @@ impl InProcessServer {
         deployments.skipped.insert(service.to_owned(), deployment);
     }
 
+    /// The stream the admin channel answers on, as `--admin-fd` gives `serve` one. Called before
+    /// [`Self::run`] or [`Self::start`].
+    pub fn enable_admin(&self, stream: KjOwn<kj::io::AsyncIoStream>) {
+        *self.admin.borrow_mut() = Some(stream);
+    }
+
     /// The next config error or warning the server reports.
     pub async fn next_report(&self) -> ffi::ConfigReport {
         // The borrow lasts one poll. The sender is this server's, so the channel never closes.
@@ -173,6 +182,7 @@ impl InProcessServer {
     pub async fn run(&self, debug_port: &str) -> Result<()> {
         let options = RunOptions {
             debug_port: (!debug_port.is_empty()).then(|| debug_port.to_owned()),
+            admin_stream: self.admin.borrow_mut().take(),
             ..RunOptions::default()
         };
         let factory = Rc::clone(&self.factory);
@@ -209,6 +219,7 @@ impl InProcessServer {
         let options = RunOptions {
             socket_addresses,
             started: Some(started),
+            admin_stream: self.admin.borrow_mut().take(),
             drain_at_once: true,
             ..RunOptions::default()
         };
