@@ -498,10 +498,6 @@ fn experimental_bindings_are_refused_without_the_flag() {
             "Durable Object class bindings are an experimental feature which may change or go \
                  away in the future. You must run workerd with `--experimental` to use this \
                  feature.",
-            "Worker loader bindings are an experimental feature which may change or go away \
-                 in the future. You must run workerd with `--experimental` to use this feature.",
-            "Worker loader bindings are an experimental feature which may change or go away \
-                 in the future. You must run workerd with `--experimental` to use this feature.",
             "workerdDebugPort bindings are an experimental feature which may change or go \
                  away in the future. You must run workerd with `--experimental` to use this \
                  feature.",
@@ -509,9 +505,28 @@ fn experimental_bindings_are_refused_without_the_flag() {
                  in the future. You must run workerd with `--experimental` to use this feature.",
         ]
     );
-    assert!(rendered(&compiled.globals).is_empty());
+    // Worker loaders need none of the flag: they are what a program loads its Workers with.
+    assert_eq!(
+        rendered(&compiled.globals),
+        [
+            "(name = \"LOADER\", workerLoader = 0)",
+            "(name = \"ANON_LOADER\", workerLoader = 1)",
+        ]
+    );
     assert!(compiled.actor_classes.is_empty());
-    assert!(compiled.worker_loaders.is_empty());
+    assert_eq!(
+        compiled.worker_loaders,
+        [
+            WorkerLoaderDesignator {
+                name: "loader-id".to_owned(),
+                id: Some("loader-id".to_owned()),
+            },
+            WorkerLoaderDesignator {
+                name: "ANON_LOADER".to_owned(),
+                id: None,
+            },
+        ]
+    );
     assert!(!compiled.has_debug_port);
 
     let compiled = compile(&worker_message(7, build), &no_actors(), true);

@@ -472,9 +472,6 @@ impl Compiler<'_> {
                 global.set_actor_class(channel);
             }
             Which::WorkerLoader(loader) => {
-                if !self.experimental_feature("Worker loader") {
-                    return Ok(false);
-                }
                 self.worker_loader(loader, name, global)?;
             }
             Which::WorkerdDebugPort(()) => {
