@@ -16,6 +16,7 @@ pub mod cache;
 pub mod disk;
 pub mod network;
 pub mod rewriter;
+pub mod router;
 
 use std::cell::RefCell;
 use std::pin::Pin;

@@ -33,9 +33,10 @@
 namespace workerd::server {
 
 // Builds the header table once the headers the config's HttpOptions name (injected,
-// forwarded-proto and cf blob headers: external servers' first, then sockets') are in it. kj
-// writes a table's headers ahead of the others, in the table's order and spelling, so these reach
-// the wire as the config spells them. The names point into the config message.
+// forwarded-proto and cf blob headers: external servers' first, then sockets') and the headers a
+// `workerRouter` dispatches on are in it. kj writes a table's headers ahead of the others, in the
+// table's order and spelling, so these reach the wire as the config spells them. The names point
+// into the config message.
 static kj::Own<kj::HttpHeaderTable> buildHeaderTable(
     kj::HttpHeaderTable::Builder& builder, config::Config::Reader config) {
   auto add = [&](config::HttpOptions::Reader options) {
@@ -45,6 +46,9 @@ static kj::Own<kj::HttpHeaderTable> buildHeaderTable(
     if (options.hasCfBlobHeader()) builder.add(options.getCfBlobHeader());
   };
   for (auto service: config.getServices()) {
+    if (service.isWorkerRouter() && service.getWorkerRouter().hasHeader()) {
+      builder.add(service.getWorkerRouter().getHeader());
+    }
     if (!service.isExternal()) continue;
     auto external = service.getExternal();
     if (external.isHttp()) add(external.getHttp());

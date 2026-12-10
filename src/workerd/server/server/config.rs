@@ -456,6 +456,8 @@ pub enum Service {
     Leaf(Rc<dyn Channel>),
     Disk(Rc<DiskDirectoryService>),
     Assets(Rc<Assets>),
+    /// A `workerRouter`: forwards to the Worker service a request header names.
+    Router(Rc<crate::services::router::WorkerRouter>),
 }
 
 impl Service {
@@ -467,6 +469,7 @@ impl Service {
             Self::Leaf(channel) => Rc::clone(channel),
             Self::Disk(disk) => Rc::clone(disk) as Rc<dyn Channel>,
             Self::Assets(assets) => assets.channel(false),
+            Self::Router(router) => Rc::clone(router) as Rc<dyn Channel>,
         }
     }
 
@@ -682,6 +685,17 @@ impl Server {
             .0
             .iter()
             .filter_map(|(name, service)| Some((name.as_str(), service.as_worker()?)))
+    }
+
+    /// The channel to the default entrypoint of the service `name`, if it is a Worker: what a
+    /// `workerRouter` forwards to. Looked up per request, since a Worker may be added to the graph
+    /// while it serves.
+    pub fn worker_channel(&self, name: &str) -> Option<Rc<dyn Channel>> {
+        self.services
+            .0
+            .get(name)
+            .and_then(Service::as_worker)
+            .map(WorkerService::default_entrypoint)
     }
 
     /// Aborts every evictable actor. `reason` becomes the error of the actors' in-flight requests.
@@ -1614,8 +1628,14 @@ impl Server {
             tolerate_deployment(&server.report, name, server.link_worker(name, worker))?;
         }
         for (name, service) in &server.services.0 {
-            if let Service::Assets(assets) = service {
-                assets.link(|d| lookup_service(&server.services.0, &server.report, Some(name), d));
+            match service {
+                Service::Assets(assets) => {
+                    assets.link(|d| {
+                        lookup_service(&server.services.0, &server.report, Some(name), d)
+                    });
+                }
+                Service::Router(router) => router.link(Rc::downgrade(&server)),
+                _ => {}
             }
         }
 
@@ -1831,6 +1851,29 @@ impl Server {
 ///
 /// The construction error is reported against `name`. Deployment attribution can let the server
 /// serve the replacement; an error in a node-owned service counts toward refusal.
+/// A `workerRouter`: the service that forwards each request to the Worker its header names.
+fn make_worker_router(
+    name: &str,
+    conf: workerd_capnp::worker_router::Reader<'_>,
+    factory: &Rc<Factory>,
+    report: &Reporter,
+) -> Result<Service> {
+    if conf.get_header().map_err(capnp_error)?.is_empty() {
+        report.error_in(
+            name,
+            format!("Service named \"{name}\" has no worker router dispatch header."),
+        );
+        return Ok(Service::Leaf(Rc::new(InvalidConfigChannel)));
+    }
+    Ok(invalid_on_error(
+        name,
+        report,
+        crate::services::router::WorkerRouter::new(factory, conf)
+            .map(Rc::new)
+            .map(Service::Router),
+    ))
+}
+
 fn invalid_on_error(name: &str, report: &Reporter, service: Result<Service>) -> Service {
     match service {
         Ok(service) => service,
@@ -1935,6 +1978,9 @@ async fn make_service(
         // Made once the cluster, if any, is joined (`cluster_services`).
         Ok(service::Which::Bucket(_) | service::Which::Cache(_)) => {
             Ok(Service::Leaf(Rc::new(InvalidConfigChannel)))
+        }
+        Ok(service::Which::WorkerRouter(router)) => {
+            make_worker_router(name, router.map_err(capnp_error)?, factory, report)
         }
         Err(capnp::NotInSchema(_)) => {
             report.error_in(name, format!(

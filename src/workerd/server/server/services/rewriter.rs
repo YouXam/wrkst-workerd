@@ -129,7 +129,7 @@ impl HttpRewriter {
     /// changes nothing.
     fn edited<'a>(
         &self,
-        table: &HeaderTable,
+        table: &'a HeaderTable,
         headers: HeadersRef<'a>,
         edits: &[ffi::HeaderEdit],
     ) -> Result<Option<EditedHeaders<'a>>> {
@@ -145,7 +145,7 @@ impl HttpRewriter {
     /// proxy-form URL.
     pub fn rewrite_outgoing_request<'a>(
         &self,
-        table: &HeaderTable,
+        table: &'a HeaderTable,
         url: &str,
         headers: HeadersRef<'a>,
         cf_blob_json: Option<&str>,
@@ -187,7 +187,7 @@ impl HttpRewriter {
     /// make no sense of, to be answered with 400.
     pub fn rewrite_incoming_request<'a>(
         &self,
-        table: &HeaderTable,
+        table: &'a HeaderTable,
         url: &str,
         physical_protocol: &str,
         headers: HeadersRef<'a>,

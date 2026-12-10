@@ -1357,7 +1357,7 @@ impl std::ops::Deref for EditedHeaders<'_> {
 
 /// See `ffi::edit_headers`.
 pub fn edit_headers<'a>(
-    table: &ffi::HttpHeaderTable,
+    table: &'a ffi::HttpHeaderTable,
     headers: &'a ffi::HttpHeaders,
     edits: &[ffi::HeaderEdit],
     injected: &[ffi::HeaderEdit],

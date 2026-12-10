@@ -593,12 +593,29 @@ struct Service {
     cache @8 :CacheDirectory;
     # The Cache API's backend, which a Worker's `cacheApiOutbound` names, its entries in a
     # directory on disk.
+
+    workerRouter @9 :WorkerRouter;
+    # An HTTP service that selects a Worker service using a request header.
   }
 
   # TODO(someday): Allow defining a list of middlewares to stack on top of the service. This would
   #   be a list of Worker names, where each Worker must have a binding called `next`. This
   #   implicitly creates an inherited worker that wraps this service, with the `next` binding
   #   pointing to the service itself (or to the next middleware in the stack).
+}
+
+struct WorkerRouter {
+  # A service that forwards each request to the Worker service its header names, so that one
+  # socket serves many Workers: the program that manages them picks one per request.
+
+  header @0 :Text;
+  # The request header whose value is the target service's name, without `servicePrefix`. It is
+  # removed before the request reaches the Worker. A request without it, with an empty one, or
+  # naming a service that is not a Worker is answered with 503.
+
+  servicePrefix @1 :Text;
+  # Prepended to the header's value to name the target service, so that a header naming bare
+  # Workers cannot reach every Worker in the config.
 }
 
 struct ClusterBucket {
