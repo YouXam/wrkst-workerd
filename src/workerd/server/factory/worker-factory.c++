@@ -333,7 +333,8 @@ class RequestObserverWithTracer final: public RequestObserver, public WorkerInte
       KJ_IF_SOME(ioContext, IoContext::tryCurrent()) {
         t->recordTimestamp(ioContext.now());
       }
-      t->setOutcome(outcome, 0 * kj::MILLISECONDS, 0 * kj::MILLISECONDS);
+      t->setOutcome(outcome, 0 * kj::MILLISECONDS /* cpu time */,
+          kj::systemPreciseCalendarClock().now() - startTime);
     }
   }
 
@@ -405,6 +406,8 @@ class RequestObserverWithTracer final: public RequestObserver, public WorkerInte
   kj::Maybe<kj::Rc<WorkerTracer>> tracer;
   kj::Maybe<WorkerInterface&> inner;
   EventOutcome outcome = EventOutcome::OK;
+  // Where the event's wall time is measured from: the observer wraps the event it observes.
+  kj::Date startTime = kj::systemPreciseCalendarClock().now();
 
   // Reports the promise's failure, if any, before propagating it.
   template <typename T>
@@ -1017,8 +1020,9 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
   }
   auto tailStreamWriter = tracing::initializeTailStreamWriter(
       streamingTailWorkers.releaseAsArray(), worker.waitUntilTasks);
-  auto trace = kj::refcounted<Trace>(kj::none, kj::none, kj::none, kj::none, kj::none, nullptr,
-      entrypointName.clone(), executionModel,
+  auto trace = kj::refcounted<Trace>(kj::none /* stableId */,
+      kj::Maybe<kj::String>(kj::str(worker.name)) /* scriptName */, kj::none, kj::none, kj::none,
+      nullptr, entrypointName.clone(), executionModel,
       durableObjectId.map([](kj::String& id) { return kj::str(id); }));
   kj::Rc<WorkerTracer> tracer = kj::rc<WorkerTracer>(
       kj::none, kj::mv(trace), PipelineLogLevel::FULL, kj::none, kj::mv(tailStreamWriter));
