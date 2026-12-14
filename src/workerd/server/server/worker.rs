@@ -989,8 +989,9 @@ impl WorkerService {
         let metadata = ffi::new_request_metadata(KjMaybe::None, KjMaybe::None);
         match tail.worker_entrypoint() {
             // A tail worker that cannot handle requests is skipped rather than failing the
-            // request it tails.
-            Some(target) if target.worker.broken.get() => Ok(None),
+            // request it tails, and so is one the admin channel removed: its channel would
+            // refuse every invocation from here on.
+            Some(target) if target.worker.broken.get() || target.worker.is_removed() => Ok(None),
             Some(target) if ptr::eq(target.worker, self.as_ref()) => {
                 if is_tracer {
                     return Ok(None);

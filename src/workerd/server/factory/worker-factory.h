@@ -90,6 +90,7 @@ class ActorClassChannelHandle;
 class RpcClient;
 struct WorkerSpec;
 struct WorkerInfo;
+struct ScheduledOutcome;
 struct ContainerRef;
 struct FacetStartInfo;
 struct HttpAnswer;
@@ -226,6 +227,11 @@ kj::Own<OtlpExporter> factory_new_otlp_exporter(const WorkerFactory& factory,
     ::rust::Str instanceId);
 kj::Rc<OtlpSpanExporter> otlp_exporter_add_ref(const OtlpExporter& exporter);
 void otlp_exporter_unlink(const OtlpExporter& exporter);
+
+// Delivers a scheduled event through `worker`: `scheduledTimeMs` since the epoch, and `cron`,
+// which the event reads while it runs. Dropping the promise cancels the event.
+kj::Promise<ScheduledOutcome> worker_run_scheduled(
+    kj::Own<WorkerInterface> worker, int64_t scheduledTimeMs, ::rust::String cron);
 
 // Whether the worker has `waitUntil()` tasks left to run, and a promise that resolves when it has
 // none: the server's drain lets them finish before the process stops.

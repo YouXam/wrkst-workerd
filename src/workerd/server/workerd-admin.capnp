@@ -27,6 +27,27 @@ struct RemoveWorkerResult {
   }
 }
 
+struct DispatchScheduledResult {
+  union {
+    accepted @0 :ScheduledCompletion;
+    notFound @1 :Void;
+    noHandler @2 :Void;
+    error @3 :Text;
+  }
+}
+
+interface ScheduledCompletion {
+  # One dispatched scheduled event's settlement. The event runs detached from this capability:
+  # dropping it, or losing the admin connection, does not cancel the handler.
+
+  wait @0 () -> (outcome :Text, retry :Bool, deadlineExceeded :Bool);
+  # Resolves once the event's handler and its waitUntil tasks have settled. `outcome` names the
+  # event's outcome ("ok", "exception", ...); `retry` is false when the handler called noRetry().
+  # A dispatch its deadline cut short reports `deadlineExceeded`, outcome "exceededWallTime" and
+  # `retry` true: the cancellation destroys the event's context, so a noRetry() the handler made
+  # is not observable.
+}
+
 interface WorkerdAdmin {
   # Privileged process control interface served over the connected Unix stream passed by --admin-fd.
 
@@ -35,10 +56,24 @@ interface WorkerdAdmin {
   # Adds the Worker `worker` to the service graph as `serviceName`, which must not be the name of
   # a configured service. `digest` identifies the configuration: adding the same digest again
   # answers `alreadyLoaded`, a different one `restartRequired`.
+  #
+  # A Worker whose configuration only a restart could serve is refused: `inherit`, Durable Object
+  # topology, containers, workerLoader and access bindings, the inspector, and the module,
+  # binding, wrapped-depth and size limits (see `DynamicWorkerPolicy`). A `workflowsEngine` is
+  # not refused here and does not work: dynamic Workers do not get the engine, as in the server
+  # this replaces, and binding one fails at run time.
   addWorker @1 (serviceName :Text, digest :Data, worker :Workerd.Worker)
       -> (result :AddWorkerResult);
 
   # Removes a Worker added by `addWorker`: new invocations fail at once and `serviceName` is free
   # for another `addWorker` while the old Worker's requests and waitUntil tasks drain.
   removeWorker @2 (serviceName :Text) -> (result :RemoveWorkerResult);
+
+  # Delivers a ScheduledEvent to the default entrypoint of `serviceName`. Answers `accepted` as
+  # soon as the event runs: it then survives RPC cancellation and the admin channel's shutdown,
+  # the removal drain counts it, and the process exit drain waits for it. A `deadlineMs` above
+  # zero cancels the event that long after acceptance, at the handler's next yield to the event
+  # loop. `noHandler` answers a Worker whose default entrypoint does not export scheduled().
+  dispatchScheduled @3 (serviceName :Text, scheduledTimeMs :Int64, cron :Text, deadlineMs :UInt32)
+      -> (result :DispatchScheduledResult);
 }

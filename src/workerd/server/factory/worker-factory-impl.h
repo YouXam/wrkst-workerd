@@ -293,11 +293,24 @@ class WorkerdAdminImpl final: public admin::WorkerdAdmin::Server {
   kj::Promise<void> stats(StatsContext context) override;
   kj::Promise<void> addWorker(AddWorkerContext context) override;
   kj::Promise<void> removeWorker(RemoveWorkerContext context) override;
+  kj::Promise<void> dispatchScheduled(DispatchScheduledContext context) override;
 
  private:
   // For the checks on what a dynamically added Worker may configure.
   const WorkerFactory& factory;
   ::rust::Box<ServerHandle> server;
+};
+
+// One dispatched scheduled event's completion (`ScheduledCompletion`): waits on the event the
+// server runs, detached from this capability. Each call waits once more; the event runs once.
+class ScheduledCompletionImpl final: public admin::ScheduledCompletion::Server {
+ public:
+  explicit ScheduledCompletionImpl(::rust::Box<ScheduledCompletion> completion);
+
+  kj::Promise<void> wait(WaitContext context) override;
+
+ private:
+  ::rust::Box<ScheduledCompletion> completion;
 };
 
 // Trims the name off a durable id longer than production keeps (1024 bytes).

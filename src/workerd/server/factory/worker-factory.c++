@@ -1893,6 +1893,17 @@ kj::Maybe<InspectorServiceIsolateRegistrar&> inspectorRegistrar(const WorkerFact
 
 }  // namespace
 
+kj::Promise<ScheduledOutcome> worker_run_scheduled(
+    kj::Own<WorkerInterface> worker, int64_t scheduledTimeMs, ::rust::String cron) {
+  auto cronKj = kj::str(cron);
+  kj::Date scheduledTime = kj::UNIX_EPOCH + scheduledTimeMs * kj::MILLISECONDS;
+  auto result = co_await worker->runScheduled(scheduledTime, cronKj);
+  co_return ScheduledOutcome{
+    .outcome = kj::str(result.outcome).as<kj_rs::RustCopyUncheckedUtf8>(),
+    .retry = result.retry,
+  };
+}
+
 bool worker_has_wait_until_tasks(const CompiledWorker& worker) {
   return !worker.getImpl().waitUntilTasks.isEmpty();
 }

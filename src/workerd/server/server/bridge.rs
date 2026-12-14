@@ -20,10 +20,17 @@ pub use assets_router::mitigations::should_block_image_response;
 pub use crate::actor::MovedHook;
 pub use crate::admin::AddWorkerTask;
 pub use crate::admin::RemoveWorkerTask;
+pub use crate::admin::ScheduledCompletion;
+pub use crate::admin::ScheduledDispatch;
+pub use crate::admin::ScheduledDispatchTask;
 pub use crate::admin::add_worker_task_new;
 pub use crate::admin::add_worker_task_run;
 pub use crate::admin::remove_worker_task_new;
+pub use crate::admin::scheduled_completion_clone;
+pub use crate::admin::scheduled_completion_wait;
 pub use crate::admin::remove_worker_task_run;
+pub use crate::admin::scheduled_dispatch_task_new;
+pub use crate::admin::scheduled_dispatch_task_run;
 pub use crate::channels::ActorClassChannel;
 pub use crate::channels::ActorHooks;
 pub use crate::channels::ActorNamespaceHandle;
@@ -118,6 +125,20 @@ pub mod ffi {
     struct RemoveWorkerOutcome {
         status: u8,
         message: String,
+    }
+
+    /// What `WorkerInterface::runScheduled()` answered.
+    struct ScheduledOutcome {
+        outcome: String,
+        retry: bool,
+    }
+
+    /// A scheduled event's settlement, as `ScheduledCompletion.wait()` reports it.
+    #[derive(Clone)]
+    struct ScheduledSettlement {
+        outcome: String,
+        retry: bool,
+        deadline_exceeded: bool,
     }
 
     /// An entrypoint the compiled worker exports. `name` is empty for the default export.
@@ -570,6 +591,14 @@ pub mod ffi {
         /// handler filled in, encoded, without its name. The failures of the handler's code are
         /// in the group; an error means the handler could not be run at all.
         async fn worker_bench(worker: KjOwn<WorkerInterface>, params: &[u64]) -> Result<Vec<u64>>;
+        /// Delivers a scheduled event, `scheduled_time_ms` since the epoch and `cron` (which the
+        /// event reads while it runs), through `worker`. Dropping the promise cancels the event
+        /// at its next yield.
+        async fn worker_run_scheduled(
+            worker: KjOwn<WorkerInterface>,
+            scheduled_time_ms: i64,
+            cron: String,
+        ) -> Result<ScheduledOutcome>;
         /// Constructs an actor of `class_name` whose storage lives in `storage`. `hooks` is the
         /// actor's way back to the server; `hibernation_manager` is the evicted predecessor's,
         /// whose WebSockets the actor adopts. `container` gives the actor its container's Docker
@@ -1111,6 +1140,38 @@ pub mod ffi {
         ) -> Result<Box<RemoveWorkerTask>>;
         async fn remove_worker_task_run(task: Box<RemoveWorkerTask>)
         -> Result<RemoveWorkerOutcome>;
+
+        /// The admin channel's `dispatchScheduled`, in two calls like `addWorker`: the first
+        /// takes the request, the second runs it (and answers as soon as the event runs).
+        type ScheduledDispatchTask;
+        fn scheduled_dispatch_task_new(
+            handle: &ServerHandle,
+            service_name: String,
+            scheduled_time_ms: i64,
+            cron: String,
+            deadline_ms: u32,
+        ) -> Result<Box<ScheduledDispatchTask>>;
+        async fn scheduled_dispatch_task_run(
+            task: Box<ScheduledDispatchTask>,
+        ) -> Result<Box<ScheduledDispatch>>;
+
+        /// One `dispatchScheduled` answer: the status, its message, and the completion of the
+        /// event it accepted.
+        type ScheduledDispatch;
+        fn scheduled_dispatch_status(self: &ScheduledDispatch) -> u8;
+        fn scheduled_dispatch_message(self: &ScheduledDispatch) -> String;
+        /// Another handle on the event's completion, which runs once however many wait.
+        fn scheduled_dispatch_completion(self: &ScheduledDispatch)
+        -> Result<Box<ScheduledCompletion>>;
+
+        /// The capability `ScheduledCompletion.wait()` serves; each `wait()` clones the handle
+        /// it holds first.
+        type ScheduledCompletion;
+        fn scheduled_completion_clone(completion: &ScheduledCompletion)
+        -> Box<ScheduledCompletion>;
+        async fn scheduled_completion_wait(
+            completion: Box<ScheduledCompletion>,
+        ) -> Result<ScheduledSettlement>;
         fn resolve_entrypoint(
             self: &ServerHandle,
             service_name: &str,

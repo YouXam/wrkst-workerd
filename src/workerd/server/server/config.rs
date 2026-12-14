@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use capnp::message::ReaderOptions;
 use capnp::serialize::BufferSegments;
+use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use futures::future::RemoteHandle;
 use hashlink::LinkedHashMap;
@@ -666,7 +667,11 @@ pub struct Server {
     worker_registry: RefCell<Vec<Weak<WorkerService>>>,
     /// The removals still draining (`removeWorker`), whose workers the drain leaves to them: a
     /// `waitUntil()` task set takes one waiter.
-    pub(crate) removal_drains: RefCell<Vec<RemoteHandle<()>>>,
+    pub(crate) removal_drains: RefCell<Vec<RemovalDrain>>,
+    /// The dispatched scheduled events still running, which the exit drain waits for.
+    pub(crate) dispatches_in_flight: Cell<usize>,
+    /// The exit drain, waiting for `dispatches_in_flight` to reach zero.
+    pub(crate) dispatches_settled: RefCell<Option<oneshot::Sender<()>>>,
     /// Durable namespaces by `uniqueKey`, for actor tokens.
     namespaces_by_unique_key: HashMap<String, Rc<ActorNamespace>>,
     worker_loaders: RefCell<WorkerLoaders>,
@@ -724,6 +729,13 @@ impl OtlpTracing {
     }
 }
 
+/// One removal `removeWorker` started, still draining: the shutdown awaits it, and the next
+/// removal drops the entries of the ones that ended in the meantime.
+pub(crate) struct RemovalDrain {
+    pub(crate) handle: RemoteHandle<()>,
+    pub(crate) done: Rc<Cell<bool>>,
+}
+
 impl Server {
     /// The collector's own worker is excluded across all of its entrypoints. Dynamic workers
     /// have no configured service name and are eligible too.
@@ -757,9 +769,11 @@ impl Server {
 
     /// Registers `worker` among the run's workers, which the drain waits for.
     pub(crate) fn register_worker(&self, worker: &Rc<WorkerService>) {
-        self.worker_registry
-            .borrow_mut()
-            .push(Rc::downgrade(worker));
+        let mut registry = self.worker_registry.borrow_mut();
+        // The workers that went away drop out, so a server that adds and removes many does not
+        // keep an entry for each.
+        registry.retain(|worker| worker.strong_count() > 0);
+        registry.push(Rc::downgrade(worker));
     }
 
     /// The run's live workers: those not removed and drained, which the drain waits for.
@@ -781,8 +795,10 @@ impl Server {
     pub(crate) async fn drain_wait_until(&self) -> Result<()> {
         let drains = std::mem::take(&mut *self.removal_drains.borrow_mut());
         for drain in drains {
-            drain.await;
+            drain.handle.await;
         }
+        // Dispatched events first: they may hand off `waitUntil()` work of their own.
+        self.drain_dispatched().await;
         loop {
             let workers = self.live_workers();
             let waiting: Vec<_> = workers
@@ -1775,6 +1791,8 @@ impl Server {
             admin: AdminState::default(),
             worker_registry: RefCell::default(),
             removal_drains: RefCell::default(),
+            dispatches_in_flight: Cell::default(),
+            dispatches_settled: RefCell::default(),
             namespaces_by_unique_key,
             worker_loaders: RefCell::new(WorkerLoaders::default()),
             cluster,

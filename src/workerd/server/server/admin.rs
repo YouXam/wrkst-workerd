@@ -15,15 +15,20 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::rc::Weak;
+use std::time::Duration;
 
+use futures::FutureExt;
 use futures::channel::oneshot;
 use hashlink::LinkedHashMap;
+use kj_rs::KjMaybe;
 use workerd_capnp::worker;
 
 use crate::Result;
+use crate::bridge::ffi;
 use crate::bridge::ffi::AddWorkerOutcome;
 use crate::bridge::ffi::RemoveWorkerOutcome;
 use crate::channels::ServerHandle;
+use crate::config::RemovalDrain;
 use crate::config::Reporter;
 use crate::config::Server;
 use crate::config::Service;
@@ -392,9 +397,17 @@ impl Server {
     /// finish, then unlinks it: its channels (and the references to the graph) go, and the worker
     /// is destroyed. Cancelled by the server's teardown, the wait still unlinks.
     fn drain_removed_worker(self: &Rc<Self>, worker: Rc<WorkerService>) {
-        let factory = Rc::clone(self.factory());
+        // The guard is made before the task is spawned: a cancelled task may never be polled,
+        // and the worker still unlinks.
+        let unlink = UnlinkOnDrop(Rc::clone(&worker));
+        // Weak: a task of the factory's task set must not be what keeps the server, and so the
+        // factory, alive.
+        let factory = Rc::downgrade(self.factory());
+        let done = Rc::new(Cell::new(false));
+        let finished = DoneOnDrop(Rc::clone(&done));
         let drain = self.factory().spawn(async move {
-            let _unlink = UnlinkOnDrop(Rc::clone(&worker));
+            let _unlink = unlink;
+            let _finished = finished;
             // Requests can start `waitUntil()` tasks, and those can start requests (loopback
             // bindings, tails), so both must be seen empty at once.
             loop {
@@ -412,11 +425,24 @@ impl Server {
             }
             // A turn of its own, so the teardown cannot run inside the turn that finished the
             // worker's last request.
-            factory.eval_later().await;
+            if let Some(factory) = factory.upgrade() {
+                factory.eval_later().await;
+            }
         });
         // The shutdown awaits it too, so that a removed worker's work finishes before the
-        // process stops.
-        self.removal_drains.borrow_mut().push(drain);
+        // process stops. The drains that ended in the meantime go.
+        let mut drains = self.removal_drains.borrow_mut();
+        drains.retain(|drain| !drain.done.get());
+        drains.push(RemovalDrain { handle: drain, done });
+    }
+}
+
+/// Marks the removal drain's entry as over when it ends, however it ends.
+struct DoneOnDrop(Rc<Cell<bool>>);
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.0.set(true);
     }
 }
 
@@ -469,7 +495,6 @@ pub async fn add_worker_task_run(task: Box<AddWorkerTask>) -> Result<AddWorkerOu
     server.add_worker(service_name, digest, words).await
 }
 
-
 /// One `removeWorker` request, taken by the C++ handler and run by
 /// [`remove_worker_task_run`].
 pub struct RemoveWorkerTask {
@@ -502,3 +527,216 @@ pub async fn remove_worker_task_run(task: Box<RemoveWorkerTask>) -> Result<Remov
     server.remove_worker(service_name).await
 }
 
+/// One `dispatchScheduled` request's execution, shared by the event's runner and by whoever waits
+/// on its completion. An `Err` is the event failing to run at all, which `wait()` reports as an
+/// error rather than as an outcome.
+type SettledFuture = futures::future::Shared<
+    futures::future::LocalBoxFuture<'static, Result<ffi::ScheduledSettlement>>,
+>;
+
+/// One `dispatchScheduled` request, taken by the C++ handler (`WorkerdAdminImpl`) and run by
+/// [`scheduled_dispatch_task_run`].
+pub struct ScheduledDispatchTask {
+    server: Rc<Server>,
+    service_name: String,
+    scheduled_time_ms: i64,
+    cron: String,
+    deadline_ms: u32,
+}
+
+/// One `dispatchScheduled` answer: what became of the request, and the completion of the event it
+/// accepted.
+pub struct ScheduledDispatch {
+    status: u8,
+    message: String,
+    completion: RefCell<Option<ScheduledCompletion>>,
+}
+
+/// The capability `ScheduledCompletion.wait()` serves: the event's settlement, which the event
+/// itself runs towards whether or not anyone waits. Cloning it gives another wait; the event runs
+/// once however many do.
+#[derive(Clone)]
+pub struct ScheduledCompletion {
+    settled: SettledFuture,
+}
+
+impl ScheduledDispatch {
+    fn not_found() -> Self {
+        Self {
+            status: 1,
+            message: String::new(),
+            completion: RefCell::new(None),
+        }
+    }
+
+    fn no_handler() -> Self {
+        Self {
+            status: 2,
+            message: String::new(),
+            completion: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn scheduled_dispatch_status(&self) -> u8 {
+        self.status
+    }
+
+    pub(crate) fn scheduled_dispatch_message(&self) -> String {
+        self.message.clone()
+    }
+
+    pub(crate) fn scheduled_dispatch_completion(&self) -> Result<Box<ScheduledCompletion>> {
+        let completion = self.completion.borrow();
+        let completion = completion
+            .as_ref()
+            .ok_or_else(|| kj::failed!("the dispatch accepted no event"))?;
+        Ok(Box::new(completion.clone()))
+    }
+}
+
+/// The admin channel's `dispatchScheduled` (`WorkerdAdmin.dispatchScheduled`): takes the request,
+/// to be run by [`scheduled_dispatch_task_run`].
+pub fn scheduled_dispatch_task_new(
+    handle: &ServerHandle,
+    service_name: String,
+    scheduled_time_ms: i64,
+    cron: String,
+    deadline_ms: u32,
+) -> Result<Box<ScheduledDispatchTask>> {
+    Ok(Box::new(ScheduledDispatchTask {
+        server: handle.server()?,
+        service_name,
+        scheduled_time_ms,
+        cron,
+        deadline_ms,
+    }))
+}
+
+/// The `dispatchScheduled` request `scheduled_dispatch_task_new` took, run: see
+/// [`Server::dispatch_scheduled`].
+pub async fn scheduled_dispatch_task_run(
+    task: Box<ScheduledDispatchTask>,
+) -> Result<Box<ScheduledDispatch>> {
+    let ScheduledDispatchTask {
+        server,
+        service_name,
+        scheduled_time_ms,
+        cron,
+        deadline_ms,
+    } = *task;
+    server.dispatch_scheduled(service_name, scheduled_time_ms, cron, deadline_ms)
+}
+
+/// Another handle on the completion `scheduled_completion_wait` waits on: the event runs once,
+/// and every `wait()` sees it.
+pub fn scheduled_completion_clone(completion: &ScheduledCompletion) -> Box<ScheduledCompletion> {
+    Box::new(completion.clone())
+}
+
+/// The event the `ScheduledCompletion` of `scheduled_dispatch_task_run` accepted, awaited.
+pub async fn scheduled_completion_wait(
+    completion: Box<ScheduledCompletion>,
+) -> Result<ffi::ScheduledSettlement> {
+    completion.settled.await
+}
+
+impl Server {
+    /// The admin channel's `dispatchScheduled`: delivers a scheduled event to `service_name`'s
+    /// default entrypoint, and answers once it runs. The event is counted as a request of its
+    /// worker (so a removal waits for it) and as a dispatch (so the exit drain does), and it runs
+    /// whether or not the RPC — or its completion — is kept.
+    fn dispatch_scheduled(
+        self: &Rc<Self>,
+        service_name: String,
+        scheduled_time_ms: i64,
+        cron: String,
+        deadline_ms: u32,
+    ) -> Result<Box<ScheduledDispatch>> {
+        // The parameters are the channel's own: `WorkerdAdminImpl::dispatchScheduled` checked
+        // them, as it checks an `addWorker`'s.
+        let Some(Service::Worker(worker)) = self.graph().get(&service_name) else {
+            return Ok(Box::new(ScheduledDispatch::not_found()));
+        };
+        if !worker.has_handler(None, "scheduled") {
+            return Ok(Box::new(ScheduledDispatch::no_handler()));
+        }
+
+        let metadata = ffi::new_request_metadata(KjMaybe::None, KjMaybe::None);
+        let interface = worker.start_request(None, None, None, metadata, false)?;
+
+        // Both hold the server weakly: a task of the factory's task set must not be what keeps
+        // the factory, and so the server, alive, or its own completion would tear the set down.
+        let factory = Rc::downgrade(self.factory());
+        let execution = async move {
+            let run = async move {
+                let result = ffi::worker_run_scheduled(interface, scheduled_time_ms, cron)
+                    .await
+                    .map_err(|error| {
+                        kj::failed!("the scheduled event could not run: {error}")
+                    })?;
+                Ok(ffi::ScheduledSettlement {
+                    outcome: result.outcome,
+                    retry: result.retry,
+                    deadline_exceeded: false,
+                })
+            };
+            let Some(factory) = factory.upgrade().filter(|_| deadline_ms > 0) else {
+                return run.await;
+            };
+            // The deadline loses the join, which cancels the event: its context goes, so a
+            // noRetry() the handler made is not observable.
+            let deadline = factory.sleep(Duration::from_millis(deadline_ms.into()));
+            match futures::future::select(Box::pin(run), Box::pin(deadline)).await {
+                futures::future::Either::Left((settled, _)) => settled,
+                futures::future::Either::Right(((), _)) => Ok(ffi::ScheduledSettlement {
+                    outcome: "exceededWallTime".to_owned(),
+                    retry: true,
+                    deadline_exceeded: true,
+                }),
+            }
+        };
+        let settled = execution.boxed_local().shared();
+
+        // The event runs detached: whoever waits on the completion may have gone away. The
+        // runner also sees to the exit drain's count.
+        self.dispatches_in_flight
+            .set(self.dispatches_in_flight.get() + 1);
+        let runner = settled.clone();
+        let server = Rc::downgrade(self);
+        // Detached: nothing waits on the handle, and dropping one would cancel the event.
+        self.factory().spawn_detached(async move {
+            let _ = runner.await;
+            if let Some(server) = server.upgrade() {
+                server.dispatch_settled();
+            }
+        });
+
+        Ok(Box::new(ScheduledDispatch {
+            status: 0,
+            message: String::new(),
+            completion: RefCell::new(Some(ScheduledCompletion { settled })),
+        }))
+    }
+
+    /// One dispatched event is over.
+    fn dispatch_settled(&self) {
+        let in_flight = self.dispatches_in_flight.get();
+        debug_assert!(in_flight > 0, "a dispatch settled that never started");
+        self.dispatches_in_flight.set(in_flight - 1);
+        if in_flight == 1
+            && let Some(waiter) = self.dispatches_settled.borrow_mut().take()
+        {
+            let _ = waiter.send(());
+        }
+    }
+
+    /// Waits until no dispatched scheduled event is running: the exit drain lets them finish.
+    pub(crate) async fn drain_dispatched(&self) {
+        while self.dispatches_in_flight.get() > 0 {
+            let (sender, receiver) = oneshot::channel();
+            *self.dispatches_settled.borrow_mut() = Some(sender);
+            // The sender drops if the last dispatch settles before the receiver is polled.
+            let _ = receiver.await;
+        }
+    }
+}

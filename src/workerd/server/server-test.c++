@@ -120,6 +120,20 @@ class TestStream {
   void send(kj::StringPtr data, kj::SourceLocation loc = {}) {
     stream->write(data.asBytes()).wait(ws);
   }
+
+  // Waits for the peer's request before it is answered. Accepting the connection does not mean
+  // the client has sent anything: it runs on the Rust side of the loop, which the accept does
+  // not drive, and a reply that precedes its request is a protocol error the client rightly
+  // rejects. Reads and discards the request.
+  void awaitRequest(kj::SourceLocation loc = {}) {
+    for (uint turn = 0; turn < 64; ++turn) {
+      if (readAllAvailable() != nullptr) {
+        return;
+      }
+      ws.poll();
+    }
+    KJ_FAIL_EXPECT_AT(loc, "request never received");
+  }
   void recv(kj::StringPtr expected, kj::SourceLocation loc = {}) {
     auto actual = readAllAvailable();
     if (actual == nullptr) {
@@ -1170,6 +1184,18 @@ struct AdminRemoveResult {
   kj::String message;
 };
 
+struct AdminDispatchResult {
+  admin::DispatchScheduledResult::Which status;
+  kj::String message;
+  kj::Maybe<admin::ScheduledCompletion::Client> completion;
+};
+
+struct AdminScheduledOutcome {
+  kj::String outcome;
+  bool retry;
+  bool deadlineExceeded;
+};
+
 // The admin channel's client (`--admin-fd`), over a pipe into `TestServer`.
 class TestAdminClient {
  public:
@@ -1192,7 +1218,9 @@ class TestAdminClient {
   AdminRemoveResult removeWorker(kj::StringPtr serviceName) {
     auto request = client.removeWorkerRequest();
     request.setServiceName(serviceName);
-    auto result = request.send().wait(ws).getResult();
+    // The result views the response, which has to outlive it.
+    auto response = request.send().wait(ws);
+    auto result = response.getResult();
     switch (result.which()) {
       case admin::RemoveWorkerResult::REMOVED:
       case admin::RemoveWorkerResult::NOT_FOUND:
@@ -1203,6 +1231,34 @@ class TestAdminClient {
         return {result.which(), kj::str(result.getError())};
     }
     KJ_UNREACHABLE;
+  }
+
+  AdminDispatchResult dispatchScheduled(kj::StringPtr serviceName,
+      kj::StringPtr cron = ""_kj,
+      int64_t scheduledTimeMs = 0,
+      uint32_t deadlineMs = 0) {
+    auto request = client.dispatchScheduledRequest();
+    request.setServiceName(serviceName);
+    request.setCron(cron);
+    request.setScheduledTimeMs(scheduledTimeMs);
+    request.setDeadlineMs(deadlineMs);
+    auto response = request.send().wait(ws);
+    auto result = response.getResult();
+    switch (result.which()) {
+      case admin::DispatchScheduledResult::ACCEPTED:
+        return {result.which(), kj::str(""), result.getAccepted()};
+      case admin::DispatchScheduledResult::NOT_FOUND:
+      case admin::DispatchScheduledResult::NO_HANDLER:
+        return {result.which(), kj::str(""), kj::none};
+      case admin::DispatchScheduledResult::ERROR:
+        return {result.which(), kj::str(result.getError()), kj::none};
+    }
+    KJ_UNREACHABLE;
+  }
+
+  AdminScheduledOutcome waitScheduled(admin::ScheduledCompletion::Client completion) {
+    auto response = completion.waitRequest().send().wait(ws);
+    return {kj::str(response.getOutcome()), response.getRetry(), response.getDeadlineExceeded()};
   }
 
   admin::WorkerdAdmin::Client& getClient() {
@@ -1946,6 +2002,401 @@ KJ_TEST("Server: a binding to a removed worker fails gracefully") {
   // The caller's binding pins the removed worker's shell, but invocations are refused.
   KJ_EXPECT(test.server.getWorkerServiceCountForTest() == 2);
   expectRoute(test, "caller", "refused");
+}
+
+KJ_TEST("Server: admin dispatchScheduled delivers a scheduled event") {
+  TestServer test(R"((
+    services = [(name = "ingress", workerRouter = (header = "X-Worker-Route"))],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto added = admin.addWorker("dynamic/cron", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export default {
+        async scheduled(ctrl, env, ctx) {
+          if (ctrl.scheduledTime !== 1234567890123) throw new Error("wrong scheduledTime");
+          if (ctrl.cron === "boom") throw new Error("boom");
+          if (ctrl.cron === "0 0 * * *") ctrl.noRetry();
+        }
+      }
+    )"_kj);
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+
+  {
+    auto dispatched = admin.dispatchScheduled("dynamic/cron", "* * * * *", 1234567890123);
+    KJ_EXPECT(dispatched.status == admin::DispatchScheduledResult::ACCEPTED, dispatched.message);
+    auto outcome = admin.waitScheduled(KJ_ASSERT_NONNULL(dispatched.completion));
+    KJ_EXPECT(outcome.outcome == "ok", outcome.outcome);
+    KJ_EXPECT(outcome.retry);
+    KJ_EXPECT(!outcome.deadlineExceeded);
+  }
+
+  {
+    auto dispatched = admin.dispatchScheduled("dynamic/cron", "0 0 * * *", 1234567890123);
+    KJ_EXPECT(dispatched.status == admin::DispatchScheduledResult::ACCEPTED, dispatched.message);
+    auto completion = KJ_ASSERT_NONNULL(dispatched.completion);
+    auto outcome = admin.waitScheduled(completion);
+    KJ_EXPECT(outcome.outcome == "ok", outcome.outcome);
+    KJ_EXPECT(!outcome.retry);
+    // A completion waits as often as it is asked: the event ran once.
+    auto again = admin.waitScheduled(completion);
+    KJ_EXPECT(again.outcome == "ok", again.outcome);
+    KJ_EXPECT(again.retry == outcome.retry);
+  }
+
+  {
+    auto dispatched = admin.dispatchScheduled("dynamic/cron", "boom", 1234567890123);
+    KJ_EXPECT(dispatched.status == admin::DispatchScheduledResult::ACCEPTED, dispatched.message);
+    auto outcome = admin.waitScheduled(KJ_ASSERT_NONNULL(dispatched.completion));
+    KJ_EXPECT(outcome.outcome == "exception", outcome.outcome);
+    KJ_EXPECT(outcome.retry);
+  }
+
+  auto missing = admin.dispatchScheduled("dynamic/none");
+  KJ_EXPECT(missing.status == admin::DispatchScheduledResult::NOT_FOUND);
+
+  auto fetchOnly =
+      admin.addWorker("dynamic/fetch-only", "two"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('hi'); } }"_kj);
+  });
+  KJ_EXPECT(fetchOnly.status == admin::AddWorkerResult::ADDED, fetchOnly.message);
+  auto unhandled = admin.dispatchScheduled("dynamic/fetch-only");
+  KJ_EXPECT(unhandled.status == admin::DispatchScheduledResult::NO_HANDLER);
+
+  auto invalid = admin.dispatchScheduled("");
+  KJ_EXPECT(invalid.status == admin::DispatchScheduledResult::ERROR, invalid.message);
+}
+
+KJ_TEST("Server: a dispatched scheduled event runs detached from its completion capability") {
+  TestServer test(R"((
+    services = [
+      (name = "blocker", external = "dispatch-blocker"),
+      (name = "signal", external = "dispatch-signal"),
+      (name = "ingress", workerRouter = (header = "X-Worker-Route")),
+    ],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto added = admin.addWorker("dynamic/cron", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export default {
+        async scheduled(ctrl, env, ctx) {
+          await env.BLOCKER.fetch("http://dispatch-blocker/");
+          if (ctrl.cron !== "*/5 * * * *") throw new Error("cron lost");
+          await env.SIGNAL.fetch("http://dispatch-signal/");
+        }
+      }
+    )"_kj);
+    auto bindings = worker.initBindings(2);
+    bindings[0].setName("BLOCKER");
+    bindings[0].initService().setName("blocker");
+    bindings[1].setName("SIGNAL");
+    bindings[1].initService().setName("signal");
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+
+  {
+    auto request = admin.getClient().dispatchScheduledRequest();
+    request.setServiceName("dynamic/cron");
+    request.setCron("*/5 * * * *");
+    // The RPC is dropped right after sending: its cancellation follows the call on the wire, and
+    // the completion capability in the response is never extracted, so both are released before
+    // the event settles.
+    auto canceled = request.send();
+  }
+
+  auto blocked = test.receiveSubrequest("dispatch-blocker");
+  blocked.awaitRequest();
+  blocked.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+
+  // The handler resumed after the drop: it read its cron string (owned by the server, not the
+  // already-freed RPC params) and reached the second subrequest.
+  auto signaled = test.receiveSubrequest("dispatch-signal");
+  signaled.awaitRequest();
+  signaled.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+}
+
+KJ_TEST("Server: shutdown drain waits for a dispatched scheduled event") {
+  TestServer test(R"((
+    services = [
+      (name = "blocker", external = "dispatch-drain"),
+      (name = "ingress", workerRouter = (header = "X-Worker-Route")),
+    ],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+
+  auto drain = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(drain.promise));
+
+  auto added = admin.addWorker("dynamic/cron", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export default {
+        async scheduled(ctrl, env, ctx) {
+          await env.BLOCKER.fetch("http://dispatch-drain/");
+        }
+      }
+    )"_kj);
+    auto binding = worker.initBindings(1)[0];
+    binding.setName("BLOCKER");
+    binding.initService().setName("blocker");
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+
+  auto dispatched = admin.dispatchScheduled("dynamic/cron");
+  KJ_EXPECT(dispatched.status == admin::DispatchScheduledResult::ACCEPTED, dispatched.message);
+  auto blocked = test.receiveSubrequest("dispatch-drain");
+  blocked.awaitRequest();
+
+  // The drain closes the admin connection, but the dispatched event keeps the server alive.
+  drain.fulfiller->fulfill();
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+
+  blocked.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+  for (uint turn = 0; turn < 32 && !KJ_ASSERT_NONNULL(test.runTask).poll(test.ws); ++turn) {}
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
+KJ_TEST("Server: removeWorker waits for a dispatched scheduled event") {
+  TestServer test(R"((
+    services = [
+      (name = "blocker", external = "dispatch-remove"),
+      (name = "ingress", workerRouter = (header = "X-Worker-Route")),
+    ],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto added = admin.addWorker("dynamic/cron", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export default {
+        async scheduled(ctrl, env, ctx) {
+          await env.BLOCKER.fetch("http://dispatch-remove/");
+        }
+      }
+    )"_kj);
+    auto binding = worker.initBindings(1)[0];
+    binding.setName("BLOCKER");
+    binding.initService().setName("blocker");
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+
+  auto dispatched = admin.dispatchScheduled("dynamic/cron");
+  KJ_EXPECT(dispatched.status == admin::DispatchScheduledResult::ACCEPTED, dispatched.message);
+  auto blocked = test.receiveSubrequest("dispatch-remove");
+  blocked.awaitRequest();
+
+  auto removed = admin.removeWorker("dynamic/cron");
+  KJ_EXPECT(removed.status == admin::RemoveWorkerResult::REMOVED);
+
+  // The dispatched event counts as an in-flight request, so the removal drain keeps the worker.
+  kj::yieldUntilQueueEmpty().wait(test.ws);
+  KJ_EXPECT(test.server.getWorkerServiceCountForTest() == 1);
+
+  blocked.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+  auto outcome = admin.waitScheduled(KJ_ASSERT_NONNULL(dispatched.completion));
+  KJ_EXPECT(outcome.outcome == "ok", outcome.outcome);
+
+  // Settlement released the invocation guard, so the removal drain finishes even while the
+  // completion capability stays held. The drain holds a Rust waker, which resumes a loop idle
+  // later (`kj-rs/waker.h`), so pump the loop rather than only yielding to its queue.
+  for (uint turn = 0; turn < 32 && test.server.getWorkerServiceCountForTest() != 0; ++turn) {
+    test.ws.poll();
+  }
+  KJ_EXPECT(test.server.getWorkerServiceCountForTest() == 0);
+}
+
+KJ_TEST("Server: dispatchScheduled deadline cancels a stuck event") {
+  TestServer test(R"((
+    services = [(name = "ingress", workerRouter = (header = "X-Worker-Route"))],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto added = admin.addWorker("dynamic/cron", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export default {
+        async scheduled(ctrl, env, ctx) {
+          await new Promise(resolve => setTimeout(resolve, 3600000));
+        }
+      }
+    )"_kj);
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+
+  auto dispatched = admin.dispatchScheduled("dynamic/cron", ""_kj, 0, 5000);
+  KJ_EXPECT(dispatched.status == admin::DispatchScheduledResult::ACCEPTED, dispatched.message);
+
+  auto pendingWait =
+      KJ_ASSERT_NONNULL(dispatched.completion).waitRequest().send().eagerlyEvaluate(nullptr);
+  KJ_EXPECT(!pendingWait.poll(test.ws));
+
+  test.wait(6);
+  auto outcome = pendingWait.wait(test.ws);
+  KJ_EXPECT(outcome.getDeadlineExceeded());
+  KJ_EXPECT(kj::str(outcome.getOutcome()) == "exceededWallTime", outcome.getOutcome());
+  KJ_EXPECT(outcome.getRetry());
+
+  // The cancellation released the event's invocation guard: the worker's removal drain finishes
+  // without the handler's one-hour timer ever firing.
+  auto removed = admin.removeWorker("dynamic/cron");
+  KJ_EXPECT(removed.status == admin::RemoveWorkerResult::REMOVED);
+  for (uint turn = 0; turn < 32 && test.server.getWorkerServiceCountForTest() != 0; ++turn) {
+    test.ws.poll();
+  }
+  KJ_EXPECT(test.server.getWorkerServiceCountForTest() == 0);
+}
+
+KJ_TEST("Server: admin addWorker refuses what only a restart could serve") {
+  TestServer test(R"((
+    services = [(name = "ingress", workerRouter = (header = "X-Worker-Route", servicePrefix = "dynamic/"))],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto inherited =
+      admin.addWorker("dynamic/inherit", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('inherited'); } }"_kj);
+    worker.setInherit("the-config");
+  });
+  KJ_EXPECT(inherited.status == admin::AddWorkerResult::ERROR, inherited.message);
+  KJ_EXPECT(inherited.message.contains("inherit"), inherited.message);
+
+  auto container =
+      admin.addWorker("dynamic/container", "two"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('contained'); } }"_kj);
+    worker.initContainerEngine().initLocalDocker().setSocketPath("docker-addr");
+  });
+  KJ_EXPECT(container.status == admin::AddWorkerResult::RESTART_REQUIRED, container.message);
+  KJ_EXPECT(container.message.contains("container engine"), container.message);
+
+  auto actors = admin.addWorker("dynamic/actors", "three"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('actors'); } }"_kj);
+    worker.initDurableObjectNamespaces(1)[0].setClassName("Actor");
+  });
+  KJ_EXPECT(actors.status == admin::AddWorkerResult::RESTART_REQUIRED, actors.message);
+
+  // None of them is served, so the name is free and the count unchanged.
+  KJ_EXPECT(admin.stats() == 0);
+  auto added = admin.addWorker("dynamic/container", "four"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('served'); } }"_kj);
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+  expectRoute(test, "container", "served");
+}
+
+KJ_TEST("Server: admin addWorker accepts the endpoints of its bounds") {
+  TestServer test(R"((
+    services = [(name = "ingress", workerRouter = (header = "X-Worker-Route", servicePrefix = "dynamic/"))],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  // The longest service name the channel takes: 1024 bytes.
+  kj::String longest = kj::heapString(1024);
+  for (auto& c: longest) c = 'n';
+  kj::Array<byte> digest = kj::heapArray<byte>(64);
+  for (auto& b: digest) b = 0x5a;
+
+  auto added = admin.addWorker(longest, digest, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('long'); } }"_kj);
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+  KJ_EXPECT(admin.stats() == 1);
+  KJ_EXPECT(admin.removeWorker(longest).status == admin::RemoveWorkerResult::REMOVED);
+
+  // One byte short of the limit on the other end: a single-character name and digest.
+  auto shortest = admin.addWorker("dynamic/s", "x"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('short'); } }"_kj);
+  });
+  KJ_EXPECT(shortest.status == admin::AddWorkerResult::ADDED, shortest.message);
+}
+
+KJ_TEST("Server: removing a tail worker leaves its callers serving") {
+  TestServer test(R"((
+    services = [
+      (name = "ingress", workerRouter = (header = "X-Worker-Route", servicePrefix = "dynamic/")),
+    ],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto tail = admin.addWorker("dynamic/tail", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(
+        worker, "export default { fetch() { return new Response('tailed'); }, tail() {} }"_kj);
+  });
+  KJ_EXPECT(tail.status == admin::AddWorkerResult::ADDED, tail.message);
+
+  auto app = admin.addWorker("dynamic/app", "two"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, "export default { fetch() { return new Response('app'); } }"_kj);
+    worker.initTails(1)[0].setName("dynamic/tail");
+  });
+  KJ_EXPECT(app.status == admin::AddWorkerResult::ADDED, app.message);
+  expectRoute(test, "app", "app");
+
+  // The tail's service is gone, so it is skipped: the caller's request is served all the same.
+  KJ_EXPECT(admin.removeWorker("dynamic/tail").status == admin::RemoveWorkerResult::REMOVED);
+  expectRoute(test, "app", "app");
+}
+
+KJ_TEST("Server: dispatchScheduled refuses parameters outside its bounds") {
+  TestServer test(R"((
+    services = [(name = "ingress", workerRouter = (header = "X-Worker-Route"))],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")],
+  ))"_kj);
+  TestAdminClient admin(test);
+  test.start();
+
+  auto added = admin.addWorker("dynamic/cron", "one"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export default {
+        async scheduled(ctrl, env, ctx) {}
+      }
+    )"_kj);
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+
+  kj::String longestName = kj::heapString(1025);
+  for (auto& c: longestName) c = 'n';
+  auto name = admin.dispatchScheduled(longestName);
+  KJ_EXPECT(name.status == admin::DispatchScheduledResult::ERROR, name.message);
+
+  kj::String longestCron = kj::heapString(1025);
+  for (auto& c: longestCron) c = '*';
+  auto cron = admin.dispatchScheduled("dynamic/cron", longestCron);
+  KJ_EXPECT(cron.status == admin::DispatchScheduledResult::ERROR, cron.message);
+
+  auto never = admin.dispatchScheduled("dynamic/cron", "* * * * *", -1);
+  KJ_EXPECT(never.status == admin::DispatchScheduledResult::ERROR, never.message);
+
+  auto beyond = admin.dispatchScheduled("dynamic/cron", "* * * * *", 9'000'000'000'001);
+  KJ_EXPECT(beyond.status == admin::DispatchScheduledResult::ERROR, beyond.message);
 }
 
 KJ_TEST("Server: worker router dispatches by header") {

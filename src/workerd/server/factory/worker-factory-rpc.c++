@@ -206,6 +206,10 @@ namespace {
 // the admin channel's caller is someone else's process.
 constexpr size_t MAX_SERVICE_NAME_BYTES = 1024;
 constexpr size_t MAX_DIGEST_BYTES = 64;
+constexpr size_t MAX_CRON_BYTES = 1024;
+// Bounds scheduledTimeMs so that converting it to a nanosecond-granularity kj::Duration cannot
+// overflow.
+constexpr int64_t MAX_SCHEDULED_TIME_MS = 9'000'000'000'000;
 constexpr uint64_t MAX_WORKER_WORDS = 24 * 1024 * 1024 / sizeof(capnp::word);
 constexpr uint MAX_DYNAMIC_MODULES = 4096;
 constexpr uint MAX_DYNAMIC_BINDING_NODES = 4096;
@@ -220,6 +224,10 @@ constexpr uint8_t ERROR = 2;
 constexpr uint8_t RESTART_REQUIRED = 3;
 constexpr uint8_t REMOVED = 0;
 constexpr uint8_t NOT_FOUND = 1;
+constexpr uint8_t DISPATCH_ACCEPTED = 0;
+constexpr uint8_t DISPATCH_NOT_FOUND = 1;
+constexpr uint8_t DISPATCH_NO_HANDLER = 2;
+constexpr uint8_t DISPATCH_ERROR = 3;
 
 // What a dynamically added Worker may not configure: everything whose setup the process made
 // before the admin channel could reach it.
@@ -427,6 +435,64 @@ kj::Promise<void> WorkerdAdminImpl::removeWorker(RemoveWorkerContext context) {
     default:
       KJ_FAIL_REQUIRE("the server answered an unknown removeWorker status", outcome.status);
   }
+}
+
+kj::Promise<void> WorkerdAdminImpl::dispatchScheduled(DispatchScheduledContext context) {
+  auto params = context.getParams();
+  auto setError = [&](kj::StringPtr message) {
+    context.getResults().initResult().setError(kj::str(message));
+  };
+  if (params.getServiceName().size() == 0 ||
+      params.getServiceName().size() > MAX_SERVICE_NAME_BYTES) {
+    setError("serviceName must contain between 1 and 1024 bytes.");
+    co_return;
+  }
+  if (params.getCron().size() > MAX_CRON_BYTES) {
+    setError("cron must contain at most 1024 bytes.");
+    co_return;
+  }
+  if (params.getScheduledTimeMs() < 0 || params.getScheduledTimeMs() > MAX_SCHEDULED_TIME_MS) {
+    setError("scheduledTimeMs is out of range.");
+    co_return;
+  }
+
+  auto task = scheduled_dispatch_task_new(*server,
+      kj::StringPtr(params.getServiceName()).as<kj_rs::RustCopyUncheckedUtf8>(),
+      params.getScheduledTimeMs(),
+      kj::StringPtr(params.getCron()).as<kj_rs::RustCopyUncheckedUtf8>(), params.getDeadlineMs());
+  auto dispatch = co_await scheduled_dispatch_task_run(kj::mv(task));
+  auto result = context.getResults().initResult();
+  switch (dispatch->scheduled_dispatch_status()) {
+    case DISPATCH_ACCEPTED:
+      result.setAccepted(
+          kj::heap<ScheduledCompletionImpl>(dispatch->scheduled_dispatch_completion()));
+      break;
+    case DISPATCH_NOT_FOUND:
+      result.setNotFound();
+      break;
+    case DISPATCH_NO_HANDLER:
+      result.setNoHandler();
+      break;
+    case DISPATCH_ERROR: {
+      auto message = dispatch->scheduled_dispatch_message();
+      result.setError(kj::heapString(message.data(), message.size()));
+      break;
+    }
+    default:
+      KJ_FAIL_REQUIRE("the server answered an unknown dispatchScheduled status",
+          dispatch->scheduled_dispatch_status());
+  }
+}
+
+ScheduledCompletionImpl::ScheduledCompletionImpl(::rust::Box<ScheduledCompletion> completion)
+    : completion(kj::mv(completion)) {}
+
+kj::Promise<void> ScheduledCompletionImpl::wait(WaitContext context) {
+  auto settlement = co_await scheduled_completion_wait(scheduled_completion_clone(*completion));
+  auto results = context.getResults();
+  results.setOutcome(kj::heapString(settlement.outcome.data(), settlement.outcome.size()));
+  results.setRetry(settlement.retry);
+  results.setDeadlineExceeded(settlement.deadline_exceeded);
 }
 
 kj::Promise<void> factory_accept_admin(
