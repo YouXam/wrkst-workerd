@@ -173,6 +173,15 @@ impl InProcessServer {
         server.graph().get(name).is_some() || server.admin().is_dynamic(name)
     }
 
+    /// How many workers the run has alive: the graph's, the admin channel's, the workerLoader
+    /// isolates', and the removed ones still draining. A test hook.
+    pub fn live_worker_service_count(&self) -> u32 {
+        self.server
+            .borrow()
+            .upgrade()
+            .map_or(0, |server| server.live_worker_service_count())
+    }
+
     /// The next config error or warning the server reports.
     pub async fn next_report(&self) -> ffi::ConfigReport {
         // The borrow lasts one poll. The sender is this server's, so the channel never closes.
@@ -190,9 +199,11 @@ impl InProcessServer {
 
     /// `workerd serve`, until [`Self::drain`]; `debug_port` is `--debug-port`, if not empty.
     pub async fn run(&self, debug_port: &str) -> Result<()> {
+        let (started, listening) = oneshot::channel();
         let options = RunOptions {
             debug_port: (!debug_port.is_empty()).then(|| debug_port.to_owned()),
             admin_stream: self.admin.borrow_mut().take(),
+            started: Some(started),
             ..RunOptions::default()
         };
         let factory = Rc::clone(&self.factory);
@@ -200,7 +211,17 @@ impl InProcessServer {
             drain.notified().await;
             Some(((), drain))
         });
-        crate::run::run(factory, options, self.reporter(), drain).await
+        let running = crate::run::run(factory, options, self.reporter(), drain);
+        // Records the server while it runs, as [`Self::start`] does, so that the host's hooks
+        // (`has_dynamic_worker_state()`, `live_worker_service_count()`) reach it. The signal is
+        // dropped unsent if the run ends before it started.
+        let recording = async {
+            if let Ok(server) = listening.await {
+                *self.server.borrow_mut() = server;
+            }
+        };
+        let ((), outcome) = futures::future::join(recording, running).await;
+        outcome
     }
 
     /// `workerd serve`, until the server is closed ([`close_in_process_server`]). Resolves once

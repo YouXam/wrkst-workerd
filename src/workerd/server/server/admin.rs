@@ -22,6 +22,7 @@ use workerd_capnp::worker;
 
 use crate::Result;
 use crate::bridge::ffi::AddWorkerOutcome;
+use crate::bridge::ffi::RemoveWorkerOutcome;
 use crate::channels::ServerHandle;
 use crate::config::Reporter;
 use crate::config::Server;
@@ -117,6 +118,11 @@ impl AdminState {
     #[must_use]
     pub fn is_dynamic(&self, name: &str) -> bool {
         self.loaded.borrow().contains_key(name)
+    }
+
+    /// Forgets that `name` was added dynamically: its digest and the name go with the worker.
+    fn forget(&self, name: &str) {
+        self.loaded.borrow_mut().remove(name);
     }
 
     /// Records that `name` is served by the worker `digest` was added for.
@@ -313,6 +319,116 @@ impl Server {
     }
 }
 
+impl RemoveWorkerOutcome {
+    fn removed() -> Self {
+        Self {
+            status: 0,
+            message: String::new(),
+        }
+    }
+
+    fn not_found() -> Self {
+        Self {
+            status: 1,
+            message: String::new(),
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            status: 2,
+            message: message.into(),
+        }
+    }
+
+    fn restart_required(message: impl Into<String>) -> Self {
+        Self {
+            status: 3,
+            message: message.into(),
+        }
+    }
+}
+
+impl Server {
+    /// The admin channel's `removeWorker`: takes the dynamically added worker `service_name` out
+    /// of the graph — its invocations fail from now on and the name is free for another add —
+    /// and drains what is still running in the background before unlinking it.
+    pub(crate) async fn remove_worker(
+        self: &Rc<Self>,
+        service_name: String,
+    ) -> Result<RemoveWorkerOutcome> {
+        let Some(turn) = self.admin().reserve() else {
+            return Ok(RemoveWorkerOutcome::error("removeWorker queue is full."));
+        };
+        let _turn = turn.wait().await;
+
+        if !self.admin().is_dynamic(&service_name) {
+            return Ok(if self.graph().is_configured(&service_name) {
+                RemoveWorkerOutcome::restart_required(
+                    "Only dynamically-added Workers can be removed.",
+                )
+            } else {
+                RemoveWorkerOutcome::not_found()
+            });
+        }
+        // Everything below is synchronous, so a cancelled request cannot leave the removal
+        // half-done: once the graph and the digest are clean, the name is free.
+        let Some(service) = self.graph().remove_dynamic(&service_name) else {
+            return Ok(RemoveWorkerOutcome::not_found());
+        };
+        let Service::Worker(worker) = &service else {
+            self.graph().insert_dynamic(service_name, service);
+            return Ok(RemoveWorkerOutcome::error(
+                "Internal error: a dynamic service is not a Worker.",
+            ));
+        };
+        self.admin().forget(&service_name);
+        worker.begin_removal();
+        self.drain_removed_worker(Rc::clone(worker));
+        Ok(RemoveWorkerOutcome::removed())
+    }
+
+    /// Waits, in the background, for the removed `worker`'s requests and `waitUntil()` tasks to
+    /// finish, then unlinks it: its channels (and the references to the graph) go, and the worker
+    /// is destroyed. Cancelled by the server's teardown, the wait still unlinks.
+    fn drain_removed_worker(self: &Rc<Self>, worker: Rc<WorkerService>) {
+        let factory = Rc::clone(self.factory());
+        let drain = self.factory().spawn(async move {
+            let _unlink = UnlinkOnDrop(Rc::clone(&worker));
+            // Requests can start `waitUntil()` tasks, and those can start requests (loopback
+            // bindings, tails), so both must be seen empty at once.
+            loop {
+                while worker.has_active_requests() {
+                    worker.requests_empty().await;
+                }
+                if let Err(error) = worker.wait_until_tasks_empty().await {
+                    // The drain must not take the server down: report and unlink.
+                    tracing::error!("removed worker drain failed: {}", error.description());
+                    break;
+                }
+                if !worker.has_active_requests() && !worker.has_wait_until_tasks() {
+                    break;
+                }
+            }
+            // A turn of its own, so the teardown cannot run inside the turn that finished the
+            // worker's last request.
+            factory.eval_later().await;
+        });
+        // The shutdown awaits it too, so that a removed worker's work finishes before the
+        // process stops.
+        self.removal_drains.borrow_mut().push(drain);
+    }
+}
+
+/// Unlinks the worker when it drops, however the removal drain ends.
+struct UnlinkOnDrop(Rc<WorkerService>);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        self.0.unlink();
+    }
+}
+
 /// One `addWorker` request, taken by the C++ handler (`WorkerdAdminImpl`) and run by
 /// [`add_worker_task_run`]. It owns the worker's message: the C++ handler copies the request's
 /// before starting the task.
@@ -351,5 +467,38 @@ pub async fn add_worker_task_run(task: Box<AddWorkerTask>) -> Result<AddWorkerOu
         .upgrade()
         .ok_or_else(|| kj::disconnected!("the server is shutting down"))?;
     server.add_worker(service_name, digest, words).await
+}
+
+
+/// One `removeWorker` request, taken by the C++ handler and run by
+/// [`remove_worker_task_run`].
+pub struct RemoveWorkerTask {
+    server: Weak<Server>,
+    service_name: String,
+}
+
+/// The admin channel's `removeWorker` (`WorkerdAdmin.removeWorker`): takes the request for the
+/// worker `service_name`, to be removed by [`remove_worker_task_run`].
+pub fn remove_worker_task_new(
+    handle: &ServerHandle,
+    service_name: String,
+) -> Result<Box<RemoveWorkerTask>> {
+    Ok(Box::new(RemoveWorkerTask {
+        server: Rc::downgrade(&handle.server()?),
+        service_name,
+    }))
+}
+
+/// The `removeWorker` request `remove_worker_task_new` took, run: see
+/// [`Server::remove_worker`].
+pub async fn remove_worker_task_run(task: Box<RemoveWorkerTask>) -> Result<RemoveWorkerOutcome> {
+    let RemoveWorkerTask {
+        server,
+        service_name,
+    } = *task;
+    let server = server
+        .upgrade()
+        .ok_or_else(|| kj::disconnected!("the server is shutting down"))?;
+    server.remove_worker(service_name).await
 }
 

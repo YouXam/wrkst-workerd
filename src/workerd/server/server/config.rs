@@ -23,6 +23,7 @@ use std::time::Duration;
 use capnp::message::ReaderOptions;
 use capnp::serialize::BufferSegments;
 use futures::future::LocalBoxFuture;
+use futures::future::RemoteHandle;
 use hashlink::LinkedHashMap;
 use kj_rs::KjMaybe;
 use kj_rs::KjOwn;
@@ -138,6 +139,13 @@ impl Factory {
         let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
         // A timer's delay does not fail.
         let _ = ffi::factory_sleep(&self.inner, nanos).await;
+    }
+
+    /// Completes on the next turn of the event loop: work that must not run inside the turn that
+    /// woke it (a teardown after the last request of a worker).
+    pub async fn eval_later(&self) {
+        // The turn does not fail.
+        let _ = ffi::factory_eval_later(&self.inner).await;
     }
 }
 
@@ -656,6 +664,9 @@ pub struct Server {
     /// workerLoader isolates (which the graph does not hold). Weak: a worker that goes away —
     /// removed, its loader isolate unloaded — drops out.
     worker_registry: RefCell<Vec<Weak<WorkerService>>>,
+    /// The removals still draining (`removeWorker`), whose workers the drain leaves to them: a
+    /// `waitUntil()` task set takes one waiter.
+    pub(crate) removal_drains: RefCell<Vec<RemoteHandle<()>>>,
     /// Durable namespaces by `uniqueKey`, for actor tokens.
     namespaces_by_unique_key: HashMap<String, Rc<ActorNamespace>>,
     worker_loaders: RefCell<WorkerLoaders>,
@@ -751,6 +762,11 @@ impl Server {
             .push(Rc::downgrade(worker));
     }
 
+    /// The run's live workers: those not removed and drained, which the drain waits for.
+    pub(crate) fn live_worker_service_count(&self) -> u32 {
+        u32::try_from(self.live_workers().len()).unwrap_or(u32::MAX)
+    }
+
     /// The run's live workers.
     fn live_workers(&self) -> Vec<Rc<WorkerService>> {
         let mut registry = self.worker_registry.borrow_mut();
@@ -760,13 +776,20 @@ impl Server {
 
     /// Waits until no worker has a `waitUntil()` task left, so that the work requests handed off
     /// finishes before the process stops. A task may start another (`waitUntil()` inside
-    /// `waitUntil()`), so the wait repeats until a turn finds nothing.
+    /// `waitUntil()`), so the wait repeats until a turn finds nothing. A removed worker's drain
+    /// does the same for it, and is awaited first.
     pub(crate) async fn drain_wait_until(&self) -> Result<()> {
+        let drains = std::mem::take(&mut *self.removal_drains.borrow_mut());
+        for drain in drains {
+            drain.await;
+        }
         loop {
             let workers = self.live_workers();
             let waiting: Vec<_> = workers
                 .iter()
-                .filter(|worker| worker.has_wait_until_tasks())
+                // A removed worker's wait is the removal drain's, and a `TaskSet::onEmpty()`
+                // takes one waiter.
+                .filter(|worker| !worker.is_removed() && worker.has_wait_until_tasks())
                 .map(|worker| worker.wait_until_tasks_empty())
                 .collect();
             if !waiting.is_empty() {
@@ -776,11 +799,11 @@ impl Server {
             }
             // A finished task's failure surfaces on the loop's next turn: let it before
             // declaring the drain done.
-            tokio::task::yield_now().await;
+            self.factory.eval_later().await;
             if !self
                 .live_workers()
                 .iter()
-                .any(|worker| worker.has_wait_until_tasks())
+                .any(|worker| !worker.is_removed() && worker.has_wait_until_tasks())
             {
                 return Ok(());
             }
@@ -1751,6 +1774,7 @@ impl Server {
             actor_configs,
             admin: AdminState::default(),
             worker_registry: RefCell::default(),
+            removal_drains: RefCell::default(),
             namespaces_by_unique_key,
             worker_loaders: RefCell::new(WorkerLoaders::default()),
             cluster,

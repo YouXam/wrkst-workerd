@@ -292,6 +292,7 @@ class WorkerdAdminImpl final: public admin::WorkerdAdmin::Server {
 
   kj::Promise<void> stats(StatsContext context) override;
   kj::Promise<void> addWorker(AddWorkerContext context) override;
+  kj::Promise<void> removeWorker(RemoveWorkerContext context) override;
 
  private:
   // For the checks on what a dynamically added Worker may configure.

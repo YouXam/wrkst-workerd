@@ -212,11 +212,14 @@ constexpr uint MAX_DYNAMIC_BINDING_NODES = 4096;
 constexpr uint MAX_DYNAMIC_NESTED_ITEMS = 4096;
 constexpr uint MAX_DYNAMIC_WRAPPED_DEPTH = 16;
 
-// `AddWorkerOutcome.status`'s values, as the server sets them (server/admin.rs).
+// `AddWorkerOutcome.status` and `RemoveWorkerOutcome.status`'s values, as the server sets them
+// (server/admin.rs).
 constexpr uint8_t ADDED = 0;
 constexpr uint8_t ALREADY_LOADED = 1;
 constexpr uint8_t ERROR = 2;
 constexpr uint8_t RESTART_REQUIRED = 3;
+constexpr uint8_t REMOVED = 0;
+constexpr uint8_t NOT_FOUND = 1;
 
 // What a dynamically added Worker may not configure: everything whose setup the process made
 // before the admin channel could reach it.
@@ -394,6 +397,35 @@ kj::Promise<void> WorkerdAdminImpl::addWorker(AddWorkerContext context) {
       break;
     default:
       KJ_FAIL_REQUIRE("the server answered an unknown addWorker status", outcome.status);
+  }
+}
+
+kj::Promise<void> WorkerdAdminImpl::removeWorker(RemoveWorkerContext context) {
+  auto serviceNameParam = context.getParams().getServiceName();
+  if (serviceNameParam.size() == 0 || serviceNameParam.size() > MAX_SERVICE_NAME_BYTES) {
+    context.getResults().initResult().setError(
+        "serviceName must contain between 1 and 1024 bytes.");
+    co_return;
+  }
+
+  auto outcome = co_await remove_worker_task_run(remove_worker_task_new(
+      *server, kj::StringPtr(serviceNameParam).as<kj_rs::RustCopyUncheckedUtf8>()));
+  auto result = context.getResults().initResult();
+  switch (outcome.status) {
+    case REMOVED:
+      result.setRemoved();
+      break;
+    case NOT_FOUND:
+      result.setNotFound();
+      break;
+    case ERROR:
+      result.setError(kj::heapString(outcome.message.data(), outcome.message.size()));
+      break;
+    case RESTART_REQUIRED:
+      result.setRestartRequired(kj::heapString(outcome.message.data(), outcome.message.size()));
+      break;
+    default:
+      KJ_FAIL_REQUIRE("the server answered an unknown removeWorker status", outcome.status);
   }
 }
 

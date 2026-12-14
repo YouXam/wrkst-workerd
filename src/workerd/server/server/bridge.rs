@@ -19,8 +19,11 @@ pub use assets_router::mitigations::should_block_image_response;
 
 pub use crate::actor::MovedHook;
 pub use crate::admin::AddWorkerTask;
+pub use crate::admin::RemoveWorkerTask;
 pub use crate::admin::add_worker_task_new;
 pub use crate::admin::add_worker_task_run;
+pub use crate::admin::remove_worker_task_new;
+pub use crate::admin::remove_worker_task_run;
 pub use crate::channels::ActorClassChannel;
 pub use crate::channels::ActorHooks;
 pub use crate::channels::ActorNamespaceHandle;
@@ -105,6 +108,14 @@ pub mod ffi {
     /// The admin channel's `addWorker` answer (`AddWorkerResult`'s union, flattened): `status` is
     /// 0 added, 1 alreadyLoaded, 2 error, 3 restartRequired; `message` is for the last two.
     struct AddWorkerOutcome {
+        status: u8,
+        message: String,
+    }
+
+    /// The admin channel's `removeWorker` answer (`RemoveWorkerResult`'s union, flattened):
+    /// `status` is 0 removed, 1 notFound, 2 error, 3 restartRequired; `message` is for the last
+    /// two.
+    struct RemoveWorkerOutcome {
         status: u8,
         message: String,
     }
@@ -437,6 +448,8 @@ pub mod ffi {
         fn factory_timer_now(factory: &WorkerFactory) -> u64;
         /// Completes `nanos` from now on the factory's `kj::Timer`.
         async fn factory_sleep(factory: &WorkerFactory, nanos: u64);
+        /// Completes on the next turn of the event loop (`kj::evalLater()`).
+        async fn factory_eval_later(factory: &WorkerFactory);
         /// The header table every `kj::HttpHeaders` handed to a worker is built against.
         fn factory_header_table<'a>(factory: &'a WorkerFactory) -> &'a HttpHeaderTable;
 
@@ -1038,6 +1051,9 @@ pub mod ffi {
         /// Whether the server holds a dynamically added worker `name`: its service, or the
         /// digest it was added with. A test hook.
         fn has_dynamic_worker_state(self: &InProcessServer, name: &str) -> bool;
+        /// How many workers the run has alive: the graph's, the admin channel's, the workerLoader
+        /// isolates', and the removed ones still draining. A test hook.
+        fn live_worker_service_count(self: &InProcessServer) -> u32;
         /// Revokes, with `reason` (what failed requests say), every channel `service`, `actor`
         /// and `socket` handed out. The first reason stands.
         fn revoke(self: &InProcessServer, reason: &str);
@@ -1086,6 +1102,15 @@ pub mod ffi {
             words: Vec<u64>,
         ) -> Result<Box<AddWorkerTask>>;
         async fn add_worker_task_run(task: Box<AddWorkerTask>) -> Result<AddWorkerOutcome>;
+        /// The admin channel's `removeWorker`, in two calls like `addWorker`: the first takes the
+        /// request, the second runs it.
+        type RemoveWorkerTask;
+        fn remove_worker_task_new(
+            handle: &ServerHandle,
+            service_name: String,
+        ) -> Result<Box<RemoveWorkerTask>>;
+        async fn remove_worker_task_run(task: Box<RemoveWorkerTask>)
+        -> Result<RemoveWorkerOutcome>;
         fn resolve_entrypoint(
             self: &ServerHandle,
             service_name: &str,

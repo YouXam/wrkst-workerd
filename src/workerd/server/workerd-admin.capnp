@@ -18,6 +18,15 @@ struct AddWorkerResult {
   }
 }
 
+struct RemoveWorkerResult {
+  union {
+    removed @0 :Void;
+    notFound @1 :Void;
+    restartRequired @2 :Text;
+    error @3 :Text;
+  }
+}
+
 interface WorkerdAdmin {
   # Privileged process control interface served over the connected Unix stream passed by --admin-fd.
 
@@ -28,4 +37,8 @@ interface WorkerdAdmin {
   # answers `alreadyLoaded`, a different one `restartRequired`.
   addWorker @1 (serviceName :Text, digest :Data, worker :Workerd.Worker)
       -> (result :AddWorkerResult);
+
+  # Removes a Worker added by `addWorker`: new invocations fail at once and `serviceName` is free
+  # for another `addWorker` while the old Worker's requests and waitUntil tasks drain.
+  removeWorker @2 (serviceName :Text) -> (result :RemoveWorkerResult);
 }

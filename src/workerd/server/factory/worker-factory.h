@@ -190,6 +190,8 @@ void factory_clear_tasks(const WorkerFactory& factory);
 kj::Promise<void> factory_settle_tasks(const WorkerFactory& factory);
 uint64_t factory_timer_now(const WorkerFactory& factory);
 kj::Promise<void> factory_sleep(const WorkerFactory& factory, uint64_t nanos);
+// Completes on the next turn of the event loop.
+kj::Promise<void> factory_eval_later(const WorkerFactory& factory);
 
 // The server's owner of the shared span exporter. Destroying this handle unlinks the collector
 // even when spans still hold exporter references.

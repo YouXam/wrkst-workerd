@@ -17,6 +17,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::rc::Weak;
 
+use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use hashlink::LinkedHashMap;
 use kj_rs::KjMaybe;
@@ -56,6 +57,7 @@ use crate::channels::WorkerEntrypoint;
 use crate::channels::WorkerInterface;
 use crate::channels::WorkerInterfaceList;
 use crate::channels::WorkerStub;
+use crate::channels::attach;
 use crate::cluster::ClusterNode;
 use crate::config::Factory;
 use crate::config::Reporter;
@@ -145,6 +147,14 @@ pub struct WorkerService {
     /// Whether this worker rejects every request and actor construction because of config errors
     /// attributed to its deployment.
     broken: Cell<bool>,
+    /// Whether the admin channel removed this worker: invocations are refused from then on, while
+    /// the requests already running and the `waitUntil()` tasks drain.
+    removed: Cell<bool>,
+    /// The requests `start_request` handed out and have not finished: the removal waits for them
+    /// before unlinking.
+    active_requests: Cell<usize>,
+    /// The removal drain, waiting for `active_requests` to reach zero.
+    requests_empty: RefCell<Option<oneshot::Sender<()>>>,
 }
 
 /// Where a worker's config message comes from: the configured service at its index, or the
@@ -310,6 +320,9 @@ impl WorkerService {
             channels: RefCell::new(None),
             namespaces: RefCell::new(LinkedHashMap::new()),
             broken: Cell::new(false),
+            removed: Cell::new(false),
+            active_requests: Cell::new(0),
+            requests_empty: RefCell::new(None),
         });
         this.init_namespaces(local_actor_configs);
         Ok(this)
@@ -406,6 +419,9 @@ impl WorkerService {
             channels: RefCell::new(None),
             namespaces: RefCell::new(LinkedHashMap::new()),
             broken: Cell::new(false),
+            removed: Cell::new(false),
+            active_requests: Cell::new(0),
+            requests_empty: RefCell::new(None),
         });
 
         let subrequest = loopback
@@ -828,6 +844,37 @@ impl WorkerService {
         Ok(())
     }
 
+    /// Marks the worker removed by the admin channel: invocations are refused from here on,
+    /// while the requests running keep their channels until the removal drain unlinks them.
+    pub fn begin_removal(&self) {
+        self.removed.set(true);
+    }
+
+    /// Whether the admin channel removed the worker.
+    #[must_use]
+    pub fn is_removed(&self) -> bool {
+        self.removed.get()
+    }
+
+    /// Whether a request `start_request` handed out is still running.
+    #[must_use]
+    pub fn has_active_requests(&self) -> bool {
+        self.active_requests.get() > 0
+    }
+
+    /// Resolves once every request `start_request` handed out has finished. Only the removal
+    /// drain waits here.
+    pub async fn requests_empty(&self) {
+        if self.active_requests.get() == 0 {
+            return;
+        }
+        let (sender, receiver) = oneshot::channel();
+        *self.requests_empty.borrow_mut() = Some(sender);
+        // The sender drops if the last request ends before the receiver is polled: either way the
+        // wait is over.
+        let _ = receiver.await;
+    }
+
     /// Whether the worker has `waitUntil()` tasks left to run.
     #[must_use]
     pub fn has_wait_until_tasks(&self) -> bool {
@@ -870,7 +917,7 @@ impl WorkerService {
     /// is a Durable Object class. `is_tracer` marks a request that is itself a tail worker's,
     /// which gets no tail workers of its own.
     pub fn start_request(
-        &self,
+        self: &Rc<Self>,
         entrypoint: Option<&str>,
         props: Option<KjOwn<Frankenvalue>>,
         actor: Option<&ffi::ActorHandle>,
@@ -879,6 +926,13 @@ impl WorkerService {
     ) -> Result<KjOwn<WorkerInterface>> {
         if self.broken.get() {
             return Err(invalid_config_error());
+        }
+        if self.removed.get() {
+            // A binding kept across the removal must fail with an error the caller can catch, and
+            // the removal drain may have dropped the channels already.
+            return Err(kj::failed!(
+                "jsg.Error: Cannot dispatch to a Worker that has been removed."
+            ));
         }
         let channels = self.channels()?;
 
@@ -890,7 +944,7 @@ impl WorkerService {
             self.start_tails(&channels, is_tracer)?
         };
 
-        ffi::worker_start_request(
+        let interface = ffi::worker_start_request(
             &self.worker,
             entrypoint.into(),
             props.into(),
@@ -898,12 +952,17 @@ impl WorkerService {
             Box::new(ChannelFactory(channels)),
             metadata,
             WorkerInterfaceList::new(tails),
-        )
-        .map_err(Into::into)
+        )?;
+        // The removal drain waits for the requests handed out, not just the ones starting.
+        Ok(attach(interface, RequestGuard::new(self)))
     }
 
     /// Starts the worker's tails, buffered and streaming, for one of its events.
-    fn start_tails(&self, channels: &LinkedChannels, is_tracer: bool) -> Result<Vec<Tail>> {
+    fn start_tails(
+        self: &Rc<Self>,
+        channels: &LinkedChannels,
+        is_tracer: bool,
+    ) -> Result<Vec<Tail>> {
         let mut tails = Vec::new();
         for (list, streaming) in [(&channels.tails, false), (&channels.streaming_tails, true)] {
             for tail in list {
@@ -923,7 +982,7 @@ impl WorkerService {
     /// when the event being tailed is already a tracer's: a worker tailing itself must not
     /// recurse. Only the direct self-reference is caught; a cycle through another worker is not.
     fn start_tail(
-        &self,
+        self: &Rc<Self>,
         tail: &Rc<dyn Channel>,
         is_tracer: bool,
     ) -> Result<Option<KjOwn<WorkerInterface>>> {
@@ -932,7 +991,7 @@ impl WorkerService {
             // A tail worker that cannot handle requests is skipped rather than failing the
             // request it tails.
             Some(target) if target.worker.broken.get() => Ok(None),
-            Some(target) if ptr::eq(target.worker, self) => {
+            Some(target) if ptr::eq(target.worker, self.as_ref()) => {
                 if is_tracer {
                     return Ok(None);
                 }
@@ -960,6 +1019,33 @@ impl WorkerService {
             persistent,
             usage,
         )?)
+    }
+}
+
+/// Counts one request against its worker while the `WorkerInterface` it handed out lives, and
+/// wakes the removal drain when the last one is dropped.
+struct RequestGuard {
+    worker: Rc<WorkerService>,
+}
+
+impl RequestGuard {
+    fn new(worker: &Rc<WorkerService>) -> Self {
+        worker.active_requests.set(worker.active_requests.get() + 1);
+        Self {
+            worker: Rc::clone(worker),
+        }
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let worker = &self.worker;
+        worker.active_requests.set(worker.active_requests.get() - 1);
+        if worker.active_requests.get() == 0
+            && let Some(waiter) = worker.requests_empty.borrow_mut().take()
+        {
+            let _ = waiter.send(());
+        }
     }
 }
 

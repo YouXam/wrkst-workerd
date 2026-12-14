@@ -169,6 +169,10 @@ uint64_t factory_timer_now(const WorkerFactory& factory) {
 kj::Promise<void> factory_sleep(const WorkerFactory& factory, uint64_t nanos) {
   return factory.getImpl().timer.afterDelay(nanos * kj::NANOSECONDS);
 }
+
+kj::Promise<void> factory_eval_later(const WorkerFactory& factory) {
+  return kj::evalLater([]() {});
+}
 WorkerFactory::Impl& WorkerFactory::getImpl() const {
   return *impl;
 }
