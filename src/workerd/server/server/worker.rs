@@ -147,6 +147,13 @@ pub struct WorkerService {
     broken: Cell<bool>,
 }
 
+/// Where a worker's config message comes from: the configured service at its index, or the
+/// words of an `addWorker` request.
+enum CompileSource<'a> {
+    Configured(u32),
+    Flat(&'a [u64]),
+}
+
 impl WorkerService {
     /// Compiles the worker `conf` (the config's service `service_index`, named `name`) and
     /// prepares its link. Config errors are reported, not returned: a worker with errors still
@@ -156,6 +163,51 @@ impl WorkerService {
         name: &str,
         service_index: u32,
         conf: worker::Reader<'_>,
+        actor_configs: &ActorConfigs,
+        inbound_listeners: Vec<ffi::InboundListener>,
+        report: &Reporter,
+    ) -> Result<Rc<Self>> {
+        Self::from_config(
+            factory,
+            name,
+            conf,
+            CompileSource::Configured(service_index),
+            actor_configs,
+            inbound_listeners,
+            report,
+        )
+        .await
+    }
+
+    /// A worker the admin channel added (`addWorker`): its config message is `words`, the words
+    /// of a `config::Worker`, which must outlive the compile. It has no configured index and no
+    /// inbound listeners of its own; the errors it compiles with are `report`'s, so that the
+    /// caller can hand them back instead of failing the server.
+    pub async fn new_from_flat(
+        factory: Rc<Factory>,
+        name: &str,
+        conf: worker::Reader<'_>,
+        words: &[u64],
+        actor_configs: &ActorConfigs,
+        report: &Reporter,
+    ) -> Result<Rc<Self>> {
+        Self::from_config(
+            factory,
+            name,
+            conf,
+            CompileSource::Flat(words),
+            actor_configs,
+            Vec::new(),
+            report,
+        )
+        .await
+    }
+
+    async fn from_config(
+        factory: Rc<Factory>,
+        name: &str,
+        conf: worker::Reader<'_>,
+        source: CompileSource<'_>,
         actor_configs: &ActorConfigs,
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
@@ -195,13 +247,24 @@ impl WorkerService {
             globals: std::mem::take(&mut bindings.globals),
             access_blob_header: access_blob_header.into(),
         };
-        let compiled = ffi::factory_new_worker(
-            factory.raw(),
-            &spec,
-            KjMaybe::Some(service_index),
-            KjMaybe::None,
-        )
-        .await?;
+        let (compiled, config_spec) = match source {
+            CompileSource::Configured(service_index) => {
+                let compiled = ffi::factory_new_worker(
+                    factory.raw(),
+                    &spec,
+                    KjMaybe::Some(service_index),
+                    KjMaybe::None,
+                )
+                .await?;
+                let config_spec = ffi::is_bench_mode().then_some((service_index, spec));
+                (compiled, config_spec)
+            }
+            CompileSource::Flat(words) => {
+                let compiled =
+                    ffi::factory_new_worker_from_flat(factory.raw(), &spec, words).await?;
+                (compiled, None)
+            }
+        };
 
         let info = ffi::worker_info(&compiled);
         for error in info.errors {
@@ -231,7 +294,6 @@ impl WorkerService {
         ffi::worker_set_ctx_exports(&compiled, &loopback.globals)?;
 
         let pending = pending_link(name, conf, bindings, loopback, report).map_err(capnp_error)?;
-        let config_spec = ffi::is_bench_mode().then_some((service_index, spec));
 
         let this = Rc::new(Self {
             factory,

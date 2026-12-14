@@ -213,10 +213,12 @@ fn designator(service: &str, entrypoint: Option<&str>) -> Designator {
     }
 }
 
-fn leaf_services() -> LinkedHashMap<String, Service> {
-    let mut services = LinkedHashMap::new();
-    services.insert("net".to_owned(), Service::Leaf(Rc::new(NullChannel)));
-    services.insert(
+fn leaf_services() -> Services {
+    let mut services = Services::default();
+    services
+        .configured
+        .insert("net".to_owned(), Service::Leaf(Rc::new(NullChannel)));
+    services.configured.insert(
         "bad".to_owned(),
         Service::Leaf(Rc::new(InvalidConfigChannel)),
     );

@@ -229,6 +229,11 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,
     kj::Maybe<kj::Own<DynamicSource>> dynamicSource);
+// Compiles the worker whose config message is `words`: an encoded `config::Worker`, as the admin
+// channel's `addWorker` receives it. The words must outlive the promise. The worker has no
+// inspector and no configured index.
+kj::Promise<kj::Own<CompiledWorker>> factory_new_worker_from_flat(
+    const WorkerFactory& factory, const WorkerSpec& spec, ::rust::Slice<const uint64_t> words);
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService);
 

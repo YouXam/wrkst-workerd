@@ -18,6 +18,9 @@
 pub use assets_router::mitigations::should_block_image_response;
 
 pub use crate::actor::MovedHook;
+pub use crate::admin::AddWorkerTask;
+pub use crate::admin::add_worker_task_new;
+pub use crate::admin::add_worker_task_run;
 pub use crate::channels::ActorClassChannel;
 pub use crate::channels::ActorHooks;
 pub use crate::channels::ActorNamespaceHandle;
@@ -97,6 +100,13 @@ pub mod ffi {
         protocol: String,
         address: String,
         port: u16,
+    }
+
+    /// The admin channel's `addWorker` answer (`AddWorkerResult`'s union, flattened): `status` is
+    /// 0 added, 1 alreadyLoaded, 2 error, 3 restartRequired; `message` is for the last two.
+    struct AddWorkerOutcome {
+        status: u8,
+        message: String,
     }
 
     /// An entrypoint the compiled worker exports. `name` is empty for the default export.
@@ -463,6 +473,14 @@ pub mod ffi {
             spec: &WorkerSpec,
             config_service: KjMaybe<u32>,
             dynamic_source: KjMaybe<KjOwn<DynamicSource>>,
+        ) -> Result<KjOwn<CompiledWorker>>;
+        /// Compiles the worker whose config message is `words` (an encoded `config::Worker`,
+        /// as the admin channel's `addWorker` receives it), which outlive the promise. The
+        /// worker has no inspector and no configured service index.
+        async fn factory_new_worker_from_flat(
+            factory: &WorkerFactory,
+            spec: &WorkerSpec,
+            words: &[u64],
         ) -> Result<KjOwn<CompiledWorker>>;
         /// Compiles a throwaway copy of the config's worker `services[config_service]`, which
         /// `spec` compiled, in a new isolate, destroys it, and returns how long the phases of
@@ -1048,6 +1066,18 @@ pub mod ffi {
         fn server_clone(self: &ServerHandle) -> Box<ServerHandle>;
         /// The admin channel's `stats()`: how many services are Workers.
         fn worker_service_count(self: &ServerHandle) -> u32;
+        /// The admin channel's `addWorker`, which takes the worker as `words` (an encoded
+        /// `config::Worker`) and runs in two calls: `add_worker_task_new` takes it, and
+        /// `add_worker_task_run` compiles it into a worker named `service_name`, links it into
+        /// the graph and starts serving it.
+        type AddWorkerTask;
+        fn add_worker_task_new(
+            handle: &ServerHandle,
+            service_name: String,
+            digest: Vec<u8>,
+            words: Vec<u64>,
+        ) -> Result<Box<AddWorkerTask>>;
+        async fn add_worker_task_run(task: Box<AddWorkerTask>) -> Result<AddWorkerOutcome>;
         fn resolve_entrypoint(
             self: &ServerHandle,
             service_name: &str,

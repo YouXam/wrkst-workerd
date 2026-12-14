@@ -457,6 +457,7 @@ fn crypto_key_pem_and_jwk() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one binding list, each kind checked once")]
 fn experimental_bindings_are_refused_without_the_flag() {
     let build = |mut bindings: struct_list::Builder<'_, binding::Owned>| {
         let mut eval = bindings.reborrow().get(0);

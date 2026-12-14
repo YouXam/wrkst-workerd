@@ -200,18 +200,208 @@ kj::Promise<void> factory_accept_debug_port(
 // =======================================================================================
 // Admin channel
 
-WorkerdAdminImpl::WorkerdAdminImpl(::rust::Box<ServerHandle> server): server(kj::mv(server)) {}
+namespace {
+
+// `addWorker`'s limits on the message it receives: the config compiler checks the node's config,
+// the admin channel's caller is someone else's process.
+constexpr size_t MAX_SERVICE_NAME_BYTES = 1024;
+constexpr size_t MAX_DIGEST_BYTES = 64;
+constexpr uint64_t MAX_WORKER_WORDS = 24 * 1024 * 1024 / sizeof(capnp::word);
+constexpr uint MAX_DYNAMIC_MODULES = 4096;
+constexpr uint MAX_DYNAMIC_BINDING_NODES = 4096;
+constexpr uint MAX_DYNAMIC_NESTED_ITEMS = 4096;
+constexpr uint MAX_DYNAMIC_WRAPPED_DEPTH = 16;
+
+// `AddWorkerOutcome.status`'s values, as the server sets them (server/admin.rs).
+constexpr uint8_t ADDED = 0;
+constexpr uint8_t ALREADY_LOADED = 1;
+constexpr uint8_t ERROR = 2;
+constexpr uint8_t RESTART_REQUIRED = 3;
+
+// What a dynamically added Worker may not configure: everything whose setup the process made
+// before the admin channel could reach it.
+class DynamicWorkerPolicy final {
+ public:
+  explicit DynamicWorkerPolicy(bool inspectorEnabled): inspectorEnabled(inspectorEnabled) {}
+
+  // The reason `worker` requires a restart, if it does.
+  kj::Maybe<kj::StringPtr> getRestartReason(config::Worker::Reader worker) {
+    if (worker.getDurableObjectNamespaces().size() > 0 ||
+        !worker.getDurableObjectStorage().isNone() || worker.hasDurableObjectUniqueKeyModifier()) {
+      return "Workers with Durable Object topology require a restart."_kj;
+    }
+    if (!worker.getContainerEngine().isNone()) {
+      return "Workers with a container engine require a restart."_kj;
+    }
+    if (worker.isModules() && worker.getModules().size() > MAX_DYNAMIC_MODULES) {
+      return "Worker configuration exceeds the dynamic module count limit."_kj;
+    }
+
+    uint nestedItemCount = 0;
+    if (!tryCountNestedItems(worker.getCompatibilityFlags().size(), nestedItemCount) ||
+        !tryCountNestedItems(worker.getTails().size(), nestedItemCount) ||
+        !tryCountNestedItems(worker.getStreamingTails().size(), nestedItemCount)) {
+      return "Worker configuration exceeds the dynamic nested item count limit."_kj;
+    }
+    if (worker.isModules()) {
+      for (auto module: worker.getModules()) {
+        if (!tryCountNestedItems(module.getNamedExports().size(), nestedItemCount)) {
+          return "Worker configuration exceeds the dynamic nested item count limit."_kj;
+        }
+      }
+    }
+
+    uint bindingCount = 0;
+    KJ_IF_SOME(reason,
+        getBindingRestartReason(worker.getBindings(), 0, bindingCount, nestedItemCount)) {
+      return reason;
+    }
+    if (worker.hasAccessBindingService()) {
+      return "Workers with accessBindingService require a restart."_kj;
+    }
+    if (inspectorEnabled) {
+      return "Dynamic add is unavailable while the inspector is enabled."_kj;
+    }
+    return kj::none;
+  }
+
+ private:
+  bool tryCountNestedItems(uint count, uint& total) {
+    if (count > MAX_DYNAMIC_NESTED_ITEMS - total) return false;
+    total += count;
+    return true;
+  }
+
+  kj::Maybe<kj::StringPtr> getBindingRestartReason(
+      capnp::List<config::Worker::Binding>::Reader bindings,
+      uint depth,
+      uint& bindingCount,
+      uint& nestedItemCount) {
+    for (auto binding: bindings) {
+      if (++bindingCount > MAX_DYNAMIC_BINDING_NODES) {
+        return "Worker configuration exceeds the dynamic binding count limit."_kj;
+      }
+      if (binding.isCryptoKey() &&
+          !tryCountNestedItems(binding.getCryptoKey().getUsages().size(), nestedItemCount)) {
+        return "Worker configuration exceeds the dynamic nested item count limit."_kj;
+      }
+      if (binding.isParameter() && binding.getParameter().getType().isCryptoKey() &&
+          !tryCountNestedItems(
+              binding.getParameter().getType().getCryptoKey().size(), nestedItemCount)) {
+        return "Worker configuration exceeds the dynamic nested item count limit."_kj;
+      }
+      if (binding.isWorkerLoader()) {
+        return "Workers with workerLoader bindings require a restart."_kj;
+      }
+      if (binding.isWrapped()) {
+        if (depth >= MAX_DYNAMIC_WRAPPED_DEPTH) {
+          return "Worker configuration exceeds the dynamic wrapped binding depth limit."_kj;
+        }
+        KJ_IF_SOME(reason,
+            getBindingRestartReason(binding.getWrapped().getInnerBindings(), depth + 1,
+                bindingCount, nestedItemCount)) {
+          return reason;
+        }
+      }
+    }
+    return kj::none;
+  }
+
+  bool inspectorEnabled;
+};
+
+}  // namespace
+
+WorkerdAdminImpl::WorkerdAdminImpl(const WorkerFactory& factory, ::rust::Box<ServerHandle> server)
+    : factory(factory),
+      server(kj::mv(server)) {}
 
 kj::Promise<void> WorkerdAdminImpl::stats(StatsContext context) {
   context.getResults().setWorkerServiceCount(server->worker_service_count());
   return kj::READY_NOW;
 }
 
+kj::Promise<void> WorkerdAdminImpl::addWorker(AddWorkerContext context) {
+  auto params = context.getParams();
+  auto worker = params.getWorker();
+  auto serviceNameParam = params.getServiceName();
+  auto digestParam = params.getDigest();
+
+  auto setError = [&](kj::StringPtr message) {
+    context.getResults().initResult().setError(message);
+  };
+  auto setRestartRequired = [&](kj::StringPtr message) {
+    context.getResults().initResult().setRestartRequired(message);
+  };
+
+  if (serviceNameParam.size() == 0 || serviceNameParam.size() > MAX_SERVICE_NAME_BYTES) {
+    setError("serviceName must contain between 1 and 1024 bytes.");
+    co_return;
+  }
+  if (digestParam.size() == 0 || digestParam.size() > MAX_DIGEST_BYTES) {
+    setError("digest must contain between 1 and 64 bytes.");
+    co_return;
+  }
+
+  capnp::MessageSize workerSize;
+  KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { workerSize = worker.totalSize(); })) {
+    setError(exception.getDescription());
+    co_return;
+  }
+  if (workerSize.wordCount > MAX_WORKER_WORDS) {
+    setRestartRequired("Worker configuration exceeds the dynamic add size limit.");
+    co_return;
+  }
+  if (worker.isInherit()) {
+    setError("Dynamically-added Workers cannot use inherit.");
+    co_return;
+  }
+  DynamicWorkerPolicy policy(factory.getImpl().inspectorRegistrar != kj::none);
+  KJ_IF_SOME(reason, policy.getRestartReason(worker)) {
+    setRestartRequired(reason);
+    co_return;
+  }
+
+  // The server compiles the worker from a message of its own: the RPC's message ends with the
+  // request.
+  capnp::MallocMessageBuilder message;
+  message.setRoot(worker);
+  auto flat = capnp::messageToFlatArray(message);
+  auto flatWords = kj::arrayPtr(reinterpret_cast<const uint64_t*>(flat.begin()), flat.size());
+  ::rust::Vec<uint64_t> words;
+  words.reserve(flatWords.size());
+  for (auto word: flatWords) words.push_back(word);
+  ::rust::Vec<uint8_t> digest;
+  digest.reserve(digestParam.size());
+  for (auto byte: digestParam.asBytes()) digest.push_back(byte);
+
+  auto outcome = co_await add_worker_task_run(add_worker_task_new(*server,
+      kj::StringPtr(serviceNameParam).as<kj_rs::RustCopyUncheckedUtf8>(), kj::mv(digest),
+      kj::mv(words)));
+  auto result = context.getResults().initResult();
+  switch (outcome.status) {
+    case ADDED:
+      result.setAdded();
+      break;
+    case ALREADY_LOADED:
+      result.setAlreadyLoaded();
+      break;
+    case ERROR:
+      result.setError(kj::heapString(outcome.message.data(), outcome.message.size()));
+      break;
+    case RESTART_REQUIRED:
+      result.setRestartRequired(kj::heapString(outcome.message.data(), outcome.message.size()));
+      break;
+    default:
+      KJ_FAIL_REQUIRE("the server answered an unknown addWorker status", outcome.status);
+  }
+}
+
 kj::Promise<void> factory_accept_admin(
     const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream) {
   auto& impl = factory.getImpl();
-  capnp::TwoPartyServer rpcServer(
-      admin::WorkerdAdmin::Client(kj::heap<WorkerdAdminImpl>(impl.getServer().server_clone())));
+  capnp::TwoPartyServer rpcServer(admin::WorkerdAdmin::Client(
+      kj::heap<WorkerdAdminImpl>(factory, impl.getServer().server_clone())));
   co_await rpcServer.accept(*stream);
 }
 

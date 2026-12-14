@@ -71,7 +71,7 @@ pub fn start(
     let channels: Vec<_> = server
         .services()
         .filter(|(name, _)| names.iter().any(|n| n == name))
-        .map(|(name, s)| (name.to_owned(), s.channel()))
+        .map(|(name, s)| (name, s.channel()))
         .collect();
     if channels.is_empty() {
         return Ok(None);

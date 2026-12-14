@@ -30,6 +30,8 @@
 #include <capnp/compat/json.h>
 #include <kj/encoding.h>
 
+#include <cstring>
+
 namespace workerd::server {
 
 // Builds the header table once the headers the config's HttpOptions name (injected,
@@ -1596,7 +1598,8 @@ bool supportsStartupSnapshot(kj::StringPtr name,
 // given.
 kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFactory,
     const WorkerSpec& spec,
-    kj::Maybe<uint32_t> configService,
+    kj::Maybe<config::Worker::Reader> configWorker,
+    kj::Own<kj::Array<uint64_t>> configArena,
     kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
     kj::Maybe<InspectorServiceIsolateRegistrar&> registrar) {
   auto& factory = constFactory.getImpl();
@@ -1614,8 +1617,10 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   kj::Maybe<kj::StringPtr> moduleFallback;
   capnp::List<config::Extension>::Reader extensions;
   kj::Function<void(jsg::Lock&, const Worker::Api&, v8::Local<v8::Object>)> compileBindings;
-  KJ_IF_SOME(index, configService) {
-    auto conf = factory.config.getServices()[index].getWorker();
+  KJ_IF_SOME(conf, configWorker) {
+    // A dynamically added worker's script points into the message it was compiled from: keep it
+    // with the worker. A configured worker's message is the factory's config.
+    impl->configWords = kj::mv(configArena);
     extensions = factory.config.getExtensions();
     impl->flagsArena = kj::heap<capnp::MallocMessageBuilder>();
     featureFlags = compileFlags(options, conf, *impl->flagsArena, errorReporter);
@@ -1796,7 +1801,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
               kj::Maybe<kj::String> referrer, jsg::CompilationObserver& observer,
               jsg::ModuleRegistry::ResolveMethod method,
               kj::Maybe<kj::StringPtr> rawSpecifier) mutable
-          -> kj::Maybe<kj::OneOf<kj::String, jsg::ModuleRegistry::ModuleInfo>> {
+              -> kj::Maybe<kj::OneOf<kj::String, jsg::ModuleRegistry::ModuleInfo>> {
         kj::HashMap<kj::StringPtr, kj::StringPtr> attributes;
         KJ_IF_SOME(moduleOrRedirect,
             client->tryResolve(fallback::Version::V1,
@@ -1872,15 +1877,43 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
 
 }  // namespace
 
+namespace {
+
+// The factory's inspector registrar, which a compiled worker registers with.
+kj::Maybe<InspectorServiceIsolateRegistrar&> inspectorRegistrar(const WorkerFactory& factory) {
+  return factory.getImpl().inspectorRegistrar.map(
+      [](kj::Own<InspectorServiceIsolateRegistrar>& r) -> InspectorServiceIsolateRegistrar& {
+    return *r;
+  });
+}
+
+}  // namespace
+
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,
     kj::Maybe<kj::Own<DynamicSource>> dynamicSource) {
-  auto registrar = factory.getImpl().inspectorRegistrar.map(
-      [](kj::Own<InspectorServiceIsolateRegistrar>& r) -> InspectorServiceIsolateRegistrar& {
-    return *r;
-  });
-  return compileWorker(factory, spec, configService, kj::mv(dynamicSource), registrar);
+  kj::Maybe<config::Worker::Reader> configWorker;
+  KJ_IF_SOME(index, configService) {
+    configWorker = factory.getImpl().config.getServices()[index].getWorker();
+  }
+  return compileWorker(factory, spec, configWorker, kj::Own<kj::Array<uint64_t>>(),
+      kj::mv(dynamicSource), inspectorRegistrar(factory));
+}
+
+kj::Promise<kj::Own<CompiledWorker>> factory_new_worker_from_flat(
+    const WorkerFactory& factory, const WorkerSpec& spec, ::rust::Slice<const uint64_t> words) {
+  // The worker's script points into its message, so the words are copied into memory the
+  // compiled worker can keep (`configWords`).
+  auto arena = kj::heapArray<uint64_t>(words.size());
+  if (words.size() > 0) {
+    memcpy(static_cast<void*>(arena.begin()), static_cast<const void*>(words.data()),
+        words.size() * sizeof(uint64_t));
+  }
+  capnp::FlatArrayMessageReader message(asWords(arena.asPtr()), CONFIG_READER_OPTIONS);
+  auto configWorker = message.getRoot<config::Worker>();
+  co_return co_await compileWorker(factory, spec, configWorker,
+      kj::heap<kj::Array<uint64_t>>(kj::mv(arena)), kj::none, inspectorRegistrar(factory));
 }
 
 // The copy has no inspector, even when the inspector is enabled. It couldn't be registered: it
@@ -1888,7 +1921,9 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
 // nothing can connect to would only add to the time measured.
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService) {
-  auto compiled = co_await compileWorker(factory, spec, configService, kj::none, kj::none);
+  auto compiled = co_await compileWorker(factory, spec,
+      factory.getImpl().config.getServices()[configService].getWorker(),
+      kj::Own<kj::Array<uint64_t>>(), kj::none, kj::none);
   auto& impl = compiled->getImpl();
   // `worker_set_ctx_exports()` would drop the handle under the lock; nothing calls it for a copy.
   impl.getWorker().runInLockScope(Worker::Lock::TakeSynchronously(kj::none),

@@ -34,6 +34,7 @@ use workerd_capnp::workflows_engine;
 
 use crate::Result;
 use crate::actor::ActorNamespace;
+use crate::admin::AdminState;
 use crate::bindings::ActorConfig;
 use crate::bindings::ActorConfigMap;
 use crate::bindings::ActorConfigs;
@@ -448,6 +449,7 @@ pub struct Overrides {
 }
 
 /// One named service of the config.
+#[derive(Clone)]
 pub enum Service {
     Worker(Rc<WorkerService>),
     /// An external server or a network: a channel and nothing more. A service whose config was
@@ -562,17 +564,78 @@ struct WorkerLoaders {
     anonymous: Vec<Rc<WorkerLoaderNamespace>>,
 }
 
-/// The services by name, in config order.
+/// The services by name: the config's, in config order, then the ones the admin channel added
+/// while the server ran.
 ///
 /// A worker and its Durable Object namespaces refer to each other, a cycle only
 /// `WorkerService::unlink` breaks, so dropping the services unlinks every worker: at teardown,
 /// and when the graph is abandoned half built.
 #[derive(Default)]
-pub struct Services(LinkedHashMap<String, Service>);
+pub struct Services {
+    configured: LinkedHashMap<String, Service>,
+    /// The `addWorker` services. A name holds one service: `addWorker` refuses a configured name,
+    /// and a removed dynamic service frees its own.
+    dynamic: RefCell<LinkedHashMap<String, Service>>,
+}
+
+impl Services {
+    /// The service `name`, if defined.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Service> {
+        if let Some(service) = self.dynamic.borrow().get(name) {
+            return Some(service.clone());
+        }
+        self.configured.get(name).cloned()
+    }
+
+    /// Whether a service `name` is defined.
+    #[must_use]
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.dynamic.borrow().contains_key(name) || self.configured.contains_key(name)
+    }
+
+    /// Whether the config defines a service `name`.
+    #[must_use]
+    pub(crate) fn is_configured(&self, name: &str) -> bool {
+        self.configured.contains_key(name)
+    }
+
+    /// Adds the service `name` the admin channel made (`addWorker`).
+    pub(crate) fn insert_dynamic(&self, name: String, service: Service) {
+        self.dynamic.borrow_mut().insert(name, service);
+    }
+
+    /// Takes the dynamically added service `name` back out, for an add that failed.
+    pub(crate) fn remove_dynamic(&self, name: &str) -> Option<Service> {
+        self.dynamic.borrow_mut().remove(name)
+    }
+
+    /// Every service: the config's, then the dynamic ones.
+    pub fn iter(&self) -> impl Iterator<Item = (String, Service)> {
+        // The dynamic map is a snapshot: its `RefCell` borrow cannot live in the iterator.
+        let dynamic: Vec<(String, Service)> = {
+            let dynamic = self.dynamic.borrow();
+            dynamic
+                .iter()
+                .map(|(name, service)| (name.clone(), service.clone()))
+                .collect()
+        };
+        self.configured
+            .iter()
+            .map(|(name, service)| (name.clone(), service.clone()))
+            .chain(dynamic)
+    }
+}
 
 impl Drop for Services {
     fn drop(&mut self) {
-        for worker in self.0.values().filter_map(Service::as_worker) {
+        let dynamic = std::mem::take(self.dynamic.get_mut());
+        for worker in self
+            .configured
+            .values()
+            .chain(dynamic.values())
+            .filter_map(Service::as_worker)
+        {
             worker.unlink();
         }
     }
@@ -583,6 +646,11 @@ pub struct Server {
     report: Reporter,
     otlp: Option<OtlpTracing>,
     services: Services,
+    /// The config's actor configurations, which a dynamically added worker's bindings are
+    /// checked against.
+    actor_configs: ActorConfigs,
+    /// What the admin channel added, and the queue the changes run one at a time through.
+    admin: AdminState,
     /// Durable namespaces by `uniqueKey`, for actor tokens.
     namespaces_by_unique_key: HashMap<String, Rc<ActorNamespace>>,
     worker_loaders: RefCell<WorkerLoaders>,
@@ -620,7 +688,7 @@ impl OtlpTracing {
         for error in errors {
             report.error(error);
         }
-        let collector = lookup_service(&services.0, report, None, &designator);
+        let collector = lookup_service(services, report, None, &designator);
         Ok(Some(Self {
             collector: designator.service,
             exporter: ffi::factory_new_otlp_exporter(
@@ -657,13 +725,28 @@ impl Server {
     }
 
     #[must_use]
+    pub(crate) fn graph(&self) -> &Services {
+        &self.services
+    }
+
+    #[must_use]
+    pub(crate) fn actor_configs(&self) -> &ActorConfigs {
+        &self.actor_configs
+    }
+
+    #[must_use]
+    pub(crate) fn admin(&self) -> &AdminState {
+        &self.admin
+    }
+
+    #[must_use]
     pub fn report(&self) -> &Reporter {
         &self.report
     }
 
     /// What a socket's `ServiceDesignator` resolves to; see [`lookup_service`].
     pub fn lookup(&self, designator: &Designator) -> Rc<dyn Channel> {
-        lookup_service(&self.services.0, &self.report, None, designator)
+        lookup_service(&self.services, &self.report, None, designator)
     }
 
     #[must_use]
@@ -671,25 +754,22 @@ impl Server {
         self.cluster.as_ref()
     }
 
-    /// Every service, in config order.
-    pub fn services(&self) -> impl Iterator<Item = (&str, &Service)> {
-        self.services
-            .0
-            .iter()
-            .map(|(name, service)| (name.as_str(), service))
+    /// Every service: the config's, in config order, then the dynamic ones.
+    pub fn services(&self) -> impl Iterator<Item = (String, Service)> {
+        self.services.iter()
     }
 
     /// Every worker service, in config order.
-    fn workers(&self) -> impl Iterator<Item = (&str, &Rc<WorkerService>)> {
+    fn workers(&self) -> Vec<(String, Rc<WorkerService>)> {
         self.services
-            .0
             .iter()
-            .filter_map(|(name, service)| Some((name.as_str(), service.as_worker()?)))
+            .filter_map(|(name, service)| Some((name, service.as_worker()?.clone())))
+            .collect()
     }
 
     /// The admin channel's `stats()`: how many of the services are Workers.
     pub fn worker_service_count(&self) -> u32 {
-        u32::try_from(self.workers().count()).unwrap_or(u32::MAX)
+        u32::try_from(self.workers().len()).unwrap_or(u32::MAX)
     }
 
     /// The channel to the default entrypoint of the service `name`, if it is a Worker: what a
@@ -697,8 +777,8 @@ impl Server {
     /// while it serves.
     pub fn worker_channel(&self, name: &str) -> Option<Rc<dyn Channel>> {
         self.services
-            .0
             .get(name)
+            .as_ref()
             .and_then(Service::as_worker)
             .map(WorkerService::default_entrypoint)
     }
@@ -1058,7 +1138,7 @@ fn collect_workflow_configs(
 /// by the engine's class (`WorkerService::init_workflow_namespace`).
 fn init_workflows(
     config: config::Reader<'_>,
-    services: &LinkedHashMap<String, Service>,
+    services: &Services,
     actor_configs: &ActorConfigs,
     report: &Reporter,
     cluster: Option<&Rc<ClusterNode>>,
@@ -1093,7 +1173,7 @@ fn init_workflows(
 fn init_service_workflows(
     name: &str,
     conf: workflows_engine::Reader<'_>,
-    services: &LinkedHashMap<String, Service>,
+    services: &Services,
     actor_configs: &ActorConfigs,
     report: &Reporter,
     cluster: Option<&Rc<ClusterNode>>,
@@ -1106,7 +1186,7 @@ fn init_service_workflows(
         );
         return Ok(());
     };
-    let Some(engine) = WorkflowEngine::resolve(name, conf, app, services, report)? else {
+    let Some(engine) = WorkflowEngine::resolve(name, conf, &app, services, report)? else {
         return Ok(());
     };
     for (key, config) in actor_configs.get(name).into_iter().flatten() {
@@ -1142,11 +1222,11 @@ fn tolerate_deployment(report: &Reporter, name: &str, result: Result<()>) -> Res
 struct WorkflowEngine<'a> {
     /// The app worker's service name, which the errors are reported under.
     name: &'a str,
-    app: &'a Rc<WorkerService>,
-    engine: &'a Rc<WorkerService>,
+    app: Rc<WorkerService>,
+    engine: Rc<WorkerService>,
     engine_name: String,
     engine_class: Option<String>,
-    services: &'a LinkedHashMap<String, Service>,
+    services: &'a Services,
     report: &'a Reporter,
 }
 
@@ -1156,8 +1236,8 @@ impl<'a> WorkflowEngine<'a> {
     fn resolve(
         name: &'a str,
         conf: workflows_engine::Reader<'_>,
-        app: &'a Rc<WorkerService>,
-        services: &'a LinkedHashMap<String, Service>,
+        app: &Rc<WorkerService>,
+        services: &'a Services,
         report: &'a Reporter,
     ) -> Result<Option<Self>> {
         if !conf.has_actor_class() {
@@ -1204,7 +1284,7 @@ impl<'a> WorkflowEngine<'a> {
         let engine_class = optional_text(designator.has_entrypoint(), designator.get_entrypoint())?;
         Ok(Some(Self {
             name,
-            app,
+            app: Rc::clone(app),
             engine,
             engine_name,
             engine_class,
@@ -1277,8 +1357,8 @@ impl<'a> WorkflowEngine<'a> {
             return Ok(None);
         };
         // The namespace's storage is the `bindingService` worker's directory.
-        let storage_path = match self.services.get(disk) {
-            Some(Service::Disk(disk)) => disk.writable_path(),
+        let storage_path = match self.services.get(&disk) {
+            Some(Service::Disk(disk)) => disk.writable_path().map(str::to_owned),
             _ => None,
         };
         if storage_path.is_none() {
@@ -1296,7 +1376,7 @@ impl<'a> WorkflowEngine<'a> {
                 key,
                 config.clone(),
                 actor_class,
-                storage_path,
+                storage_path.as_deref(),
                 self.engine.persistent_self_tokens(),
                 cluster,
             )
@@ -1306,7 +1386,7 @@ impl<'a> WorkflowEngine<'a> {
     /// The `localDisk` storage service of the worker a Workflow's `bindingService` names (which
     /// the Workflow's namespace takes), once the worker is checked to export the stateless
     /// entrypoint the designator names; or none after reporting why it cannot serve.
-    fn binding_storage(&self, workflow_name: &str, designator: &Designator) -> Option<&'a str> {
+    fn binding_storage(&self, workflow_name: &str, designator: &Designator) -> Option<String> {
         let binding_name = &designator.service;
         let Some(binding_service) = self.services.get(binding_name) else {
             self.report.service_reference_error(
@@ -1343,7 +1423,7 @@ impl<'a> WorkflowEngine<'a> {
             );
             return None;
         }
-        let disk = binding.storage();
+        let disk = binding.storage().map(str::to_owned);
         if disk.is_none() {
             self.report.service_error(
                 self.name,
@@ -1360,7 +1440,7 @@ impl<'a> WorkflowEngine<'a> {
 /// What a `ServiceDesignator` in the config of `referrer` (a service, or with `None` a socket)
 /// resolves to, or the invalid-config stand-in after the error was reported.
 pub fn lookup_service(
-    services: &LinkedHashMap<String, Service>,
+    services: &Services,
     report: &Reporter,
     referrer: Option<&str>,
     designator: &Designator,
@@ -1381,12 +1461,12 @@ pub fn lookup_service(
     };
     let props = configured_props(props_json.as_deref());
 
-    if let Service::Assets(assets) = service
+    if let Service::Assets(assets) = &service
         && entrypoint.as_deref().is_none_or(|e| e == "AssetWorker")
     {
         return assets.channel(entrypoint.is_some());
     }
-    let Service::Worker(worker) = service else {
+    let Service::Worker(worker) = &service else {
         if let Some(entrypoint) = entrypoint {
             report.reference_error(
                 referrer,
@@ -1443,7 +1523,7 @@ fn configured_props(props_json: Option<&str>) -> KjOwn<ffi::Frankenvalue> {
 /// What a `ServiceDesignator` naming a Durable Object class in the config of service `referrer`
 /// resolves to, or the invalid-config stand-in after the error was reported.
 pub fn lookup_actor_class(
-    services: &LinkedHashMap<String, Service>,
+    services: &Services,
     report: &Reporter,
     referrer: Option<&str>,
     designator: &Designator,
@@ -1568,15 +1648,15 @@ impl Server {
                 }
             }
             // A service of the same name (the first pass reported it) is replaced.
-            if let Some(Service::Worker(replaced)) = services.0.insert(name, service) {
+            if let Some(Service::Worker(replaced)) = services.configured.insert(name, service) {
                 replaced.unlink();
             }
         }
 
-        if !services.0.contains_key("internet") {
+        if !services.configured.contains_key("internet") {
             let internet = crate::services::make_default_network_service(&factory)?;
             services
-                .0
+                .configured
                 .insert("internet".to_owned(), Service::Leaf(internet));
         }
 
@@ -1600,7 +1680,7 @@ impl Server {
         // Every service exists: wire each worker's Workflows to the engine that runs them.
         init_workflows(
             config,
-            &services.0,
+            &services,
             &actor_configs,
             &report,
             cluster.as_ref(),
@@ -1620,6 +1700,8 @@ impl Server {
             report,
             otlp,
             services,
+            actor_configs,
+            admin: AdminState::default(),
             namespaces_by_unique_key,
             worker_loaders: RefCell::new(WorkerLoaders::default()),
             cluster,
@@ -1630,14 +1712,17 @@ impl Server {
 
         // Third pass: the links.
         for (name, worker) in server.workers() {
-            tolerate_deployment(&server.report, name, server.link_worker(name, worker))?;
+            tolerate_deployment(
+                &server.report,
+                &name,
+                server.link_worker(&name, &worker, &server.report),
+            )?;
         }
-        for (name, service) in &server.services.0 {
+        for (name, service) in server.services.iter() {
             match service {
                 Service::Assets(assets) => {
-                    assets.link(|d| {
-                        lookup_service(&server.services.0, &server.report, Some(name), d)
-                    });
+                    assets
+                        .link(|d| lookup_service(&server.services, &server.report, Some(&name), d));
                 }
                 Service::Router(router) => router.link(Rc::downgrade(&server)),
                 _ => {}
@@ -1646,7 +1731,7 @@ impl Server {
 
         // A deployment's service with errors fails every request.
         for (name, worker) in server.workers() {
-            if server.report.is_broken(name) {
+            if server.report.is_broken(&name) {
                 worker.set_broken();
             }
         }
@@ -1654,13 +1739,19 @@ impl Server {
         Ok(server)
     }
 
-    /// Resolves everything `worker`'s config names into its channel table.
-    fn link_worker(self: &Rc<Self>, name: &str, worker: &Rc<WorkerService>) -> Result<()> {
+    /// Resolves everything `worker`'s config names into its channel table. `report` collects the
+    /// errors: the server's, for the config's workers, or the admin channel's, for a worker it
+    /// adds and hands back the errors of.
+    pub(crate) fn link_worker(
+        self: &Rc<Self>,
+        name: &str,
+        worker: &Rc<WorkerService>,
+        report: &Reporter,
+    ) -> Result<()> {
         let Some(pending) = worker.take_pending_link() else {
             return Err(kj::failed!("service \"{name}\" was already linked"));
         };
-        let report = &self.report;
-        let services = &self.services.0;
+        let services = &self.services;
         let lookup =
             |designator: &Designator| lookup_service(services, report, Some(name), designator);
         let lookup_class =
@@ -1681,7 +1772,7 @@ impl Server {
         // The access binding's entrypoint is a template: its props are each request's identity.
         let mut access_binding_channel = None;
         if let Some(designator) = &pending.access_binding
-            && let Some(channel) = self.access_binding(name, designator)?
+            && let Some(channel) = self.access_binding(name, designator, report)?
         {
             access_binding_channel = Some(len_u32(&subrequest));
             subrequest.push(channel);
@@ -1698,8 +1789,12 @@ impl Server {
         let mut actor: Vec<Option<Rc<ActorNamespace>>> = Vec::new();
         for designator in &pending.bindings.actors {
             let target = match &designator.service {
-                Some(service) => services.get(service).and_then(Service::as_worker),
-                None => Some(worker),
+                Some(service) => services
+                    .get(service)
+                    .as_ref()
+                    .and_then(Service::as_worker)
+                    .cloned(),
+                None => Some(Rc::clone(worker)),
             };
             actor.push(target.and_then(|target| target.namespace(&designator.class_name)));
         }
@@ -1711,7 +1806,7 @@ impl Server {
 
         let storage_path = self.storage_path(name, pending.storage.as_deref());
 
-        let tail = |designator: &Designator| self.tail(name, designator);
+        let tail = |designator: &Designator| self.tail(name, designator, report);
         let mut tails: Vec<_> = pending.tails.iter().filter_map(tail).collect();
         let mut streaming_tails: Vec<_> = pending.streaming_tails.iter().filter_map(tail).collect();
         // Without tail workers, the tails are only looked up, for their config errors.
@@ -1753,11 +1848,12 @@ impl Server {
         &self,
         name: &str,
         designator: &Designator,
+        report: &Reporter,
     ) -> Result<Option<Rc<dyn Channel>>> {
         let target = &designator.service;
         let context = &designator.error_context;
         let entrypoint = designator.entrypoint.as_deref();
-        let error = match self.services.0.get(target) {
+        let error = match self.services.get(target) {
             Some(Service::Worker(worker)) if worker.has_loopback_entrypoint(entrypoint) => {
                 return worker.loopback_entrypoint(entrypoint).map(Some);
             }
@@ -1778,7 +1874,7 @@ impl Server {
                 )
             }
         };
-        self.report.reference_error(Some(name), target, error);
+        report.reference_error(Some(name), target, error);
         Ok(None)
     }
 
@@ -1786,10 +1882,15 @@ impl Server {
     /// could only fail, which would fail every request it tails: one whose service is missing
     /// (the lookup reported it) or already known to be broken. A worker found broken later is
     /// skipped when a request starts (`WorkerService::start_tail`).
-    fn tail(&self, name: &str, designator: &Designator) -> Option<Rc<dyn Channel>> {
-        let channel = lookup_service(&self.services.0, &self.report, Some(name), designator);
+    fn tail(
+        &self,
+        name: &str,
+        designator: &Designator,
+        report: &Reporter,
+    ) -> Option<Rc<dyn Channel>> {
+        let channel = lookup_service(&self.services, report, Some(name), designator);
         let target = &designator.service;
-        (self.services.0.contains_key(target) && !self.report.is_broken(target)).then_some(channel)
+        (self.services.contains_key(target) && !report.is_broken(target)).then_some(channel)
     }
 
     /// The directory a worker's Durable Objects persist to: the writable path of its
@@ -1797,7 +1898,7 @@ impl Server {
     /// disk service that is missing, read-only, or not a disk.
     fn storage_path(&self, name: &str, disk_name: Option<&str>) -> Option<String> {
         let disk_name = disk_name?;
-        match self.services.0.get(disk_name) {
+        match self.services.get(disk_name) {
             Some(Service::Disk(disk)) => {
                 let path = disk.writable_path();
                 if path.is_none() {
@@ -2209,19 +2310,18 @@ impl ServerHandle {
 
 impl Server {
     /// The service a debug-port request names.
-    fn debug_service(&self, service_name: &str) -> Result<&Service> {
+    fn debug_service(&self, service_name: &str) -> Result<Service> {
         self.services
-            .0
             .get(service_name)
             .ok_or_else(|| kj::failed!("jsg.Error: Worker \"{service_name}\" not found"))
     }
 
     /// The worker a channel token names.
-    fn stub_worker(&self, service_name: &str) -> Result<&Rc<WorkerService>> {
-        let service = self.services.0.get(service_name).ok_or_else(|| {
+    fn stub_worker(&self, service_name: &str) -> Result<Rc<WorkerService>> {
+        let service = self.services.get(service_name).ok_or_else(|| {
             kj::failed!("jsg.Error: Stub refers to a service that doesn't exist: {service_name}")
         })?;
-        service.as_worker().ok_or_else(|| {
+        service.as_worker().cloned().ok_or_else(|| {
             kj::failed!("jsg.Error: Stub refers to a service that is not a Worker: {service_name}")
         })
     }
@@ -2257,14 +2357,14 @@ fn cluster_services(
                     &name, cache, path, factory, cluster,
                 );
                 let service = invalid_on_error(&name, report, made.map(Service::Leaf));
-                services.0.insert(name, service);
+                services.configured.insert(name, service);
                 continue;
             }
             _ => continue,
         };
         let bucket = bucket.map_err(capnp_error)?;
         let disk = text(bucket.get_local_disk())?;
-        let disk = match services.0.get(&disk) {
+        let disk = match services.get(&disk) {
             Some(Service::Disk(disk)) => disk.writable_path().map(PathBuf::from),
             _ => None,
         };
@@ -2292,7 +2392,7 @@ fn cluster_services(
                 continue;
             }
         };
-        services.0.insert(name, Service::Leaf(channel));
+        services.configured.insert(name, Service::Leaf(channel));
     }
     Ok(())
 }

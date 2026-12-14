@@ -162,6 +162,9 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   kj::Own<capnp::MallocMessageBuilder> flagsArena;
   // A dynamic worker's source: its `env`, its tails and the content its script points into.
   kj::Maybe<DynamicWorkerSource> dynamicSource;
+  // The config message a dynamically added worker was compiled from (`addWorker`): its script
+  // points into it, so it lives as long as the worker.
+  kj::Own<kj::Array<uint64_t>> configWords;
   // A dynamic worker's I/O channel tables, numbered as the runtime numbers channels: the
   // subrequest table starts with `IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT` slots for the
   // global outbound (or a null outbound when the source gave none), then the capabilities the
@@ -285,11 +288,14 @@ class WorkerdDebugPortImpl final: public rpc::WorkerdDebugPort::Server {
 // answer comes from the server, looked up through the handle.
 class WorkerdAdminImpl final: public admin::WorkerdAdmin::Server {
  public:
-  explicit WorkerdAdminImpl(::rust::Box<ServerHandle> server);
+  WorkerdAdminImpl(const WorkerFactory& factory, ::rust::Box<ServerHandle> server);
 
   kj::Promise<void> stats(StatsContext context) override;
+  kj::Promise<void> addWorker(AddWorkerContext context) override;
 
  private:
+  // For the checks on what a dynamically added Worker may configure.
+  const WorkerFactory& factory;
   ::rust::Box<ServerHandle> server;
 };
 

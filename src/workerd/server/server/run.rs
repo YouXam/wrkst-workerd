@@ -558,10 +558,12 @@ pub async fn run(
             // last (`ClusterNode::stop_peer_sessions`).
             if let Some(node) = server.cluster() {
                 let deadlines = node.start_draining();
-                let workers = server
+                let workers: Vec<_> = server
                     .services()
-                    .filter_map(|(_, service)| service.as_worker());
+                    .filter_map(|(_, service)| service.as_worker().cloned())
+                    .collect();
                 let namespaces: Vec<_> = workers
+                    .iter()
                     .flat_map(|worker| worker.namespaces())
                     .map(|(_, ns)| ns)
                     .filter(|ns| ns.cluster().is_some())
@@ -632,11 +634,12 @@ pub async fn run(
 
     // All incoming requests have drained. Stop container-enabled actors so they cannot race
     // their terminal Docker cleanup, then wait for it while their namespaces remain available.
-    let workers = server
+    let workers: Vec<_> = server
         .services()
-        .filter_map(|(_, service)| service.as_worker());
+        .filter_map(|(_, service)| service.as_worker().cloned())
+        .collect();
     let until = stop.as_ref().map(|(_, deadlines)| deadlines.stop);
-    for (_, namespace) in workers.flat_map(|worker| worker.namespaces()) {
+    for (_, namespace) in workers.iter().flat_map(|worker| worker.namespaces()) {
         namespace.begin_container_cleanup(until).await;
     }
     let cleanup = ffi::factory_shutdown_containers(server.factory().raw());
@@ -718,7 +721,7 @@ async fn start_local(
 
     let mut targets = Vec::new();
     for (name, service) in running.server.services() {
-        if !services.matches(name) {
+        if !services.matches(&name) {
             continue;
         }
         let Some(worker) = service.as_worker() else {
@@ -727,10 +730,10 @@ async fn start_local(
         let target = |channel: Rc<dyn Channel>, target_name: String| Target {
             channel,
             name: target_name,
-            service: (name.to_owned(), Rc::clone(worker)),
+            service: (name.clone(), Rc::clone(worker)),
         };
         if worker.has_handler(None, handler) && entrypoints.matches("default") {
-            targets.push(target(service.channel(), name.to_owned()));
+            targets.push(target(service.channel(), name.clone()));
         }
         for entrypoint in worker.entrypoint_names() {
             if entrypoints.matches(entrypoint)
