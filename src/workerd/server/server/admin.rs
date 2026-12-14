@@ -113,6 +113,12 @@ impl AdminState {
         self.loaded.borrow().get(name).cloned()
     }
 
+    /// Whether a worker named `name` was added dynamically.
+    #[must_use]
+    pub fn is_dynamic(&self, name: &str) -> bool {
+        self.loaded.borrow().contains_key(name)
+    }
+
     /// Records that `name` is served by the worker `digest` was added for.
     fn record_added(&self, name: String, digest: Vec<u8>) {
         self.loaded.borrow_mut().insert(name, digest);

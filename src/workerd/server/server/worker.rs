@@ -801,7 +801,11 @@ impl WorkerService {
     /// Installs the channel table and opens the namespaces' storage. `storage_path` is the
     /// directory of the worker's `localDisk` storage service, if any. A Workflow's namespace
     /// opened its own when it was created (`init_workflow_namespace`).
-    pub fn link(&self, channels: LinkedChannels, storage_path: Option<&str>) -> Result<()> {
+    pub fn link(
+        self: &Rc<Self>,
+        channels: LinkedChannels,
+        storage_path: Option<&str>,
+    ) -> Result<()> {
         if self.channels.borrow().is_some() {
             return Err(kj::failed!("already called link()"));
         }
@@ -816,7 +820,23 @@ impl WorkerService {
                 namespace.link(storage_path)?;
             }
         }
+        // The run's drain waits for every worker's `waitUntil()` tasks, the loader's isolates
+        // and the dynamically added ones included.
+        if let Some(server) = server {
+            server.register_worker(self);
+        }
         Ok(())
+    }
+
+    /// Whether the worker has `waitUntil()` tasks left to run.
+    #[must_use]
+    pub fn has_wait_until_tasks(&self) -> bool {
+        ffi::worker_has_wait_until_tasks(&self.worker)
+    }
+
+    /// Resolves once the worker's `waitUntil()` tasks are done.
+    pub async fn wait_until_tasks_empty(&self) -> Result<()> {
+        Ok(ffi::worker_wait_until_tasks_empty(&self.worker).await?)
     }
 
     /// Cancels the worker's background work, then drops the namespaces and the channel table

@@ -506,6 +506,11 @@ pub mod ffi {
         fn worker_info(worker: &CompiledWorker) -> WorkerInfo;
         /// Compiles `ctx.exports` from an encoded `Globals` message. Called once, after the
         /// server has numbered the worker's loopback channels.
+        /// Whether the worker has `waitUntil()` tasks left to run.
+        fn worker_has_wait_until_tasks(worker: &CompiledWorker) -> bool;
+        /// Resolves once the worker's `waitUntil()` tasks are done. The worker is kept alive
+        /// while they run.
+        async fn worker_wait_until_tasks_empty(worker: &CompiledWorker);
         fn worker_set_ctx_exports(worker: &CompiledWorker, globals: &[u64]) -> Result<()>;
         /// Installs the exporter for this worker's invocation spans; none disables export.
         /// The server selects eligible workers when it links their services.
@@ -1030,6 +1035,9 @@ pub mod ffi {
         ) -> Result<Box<SubrequestChannel>>;
         /// HTTP requests to the config's http socket `name`, as a client of it would send them.
         fn socket(self: &InProcessServer, name: &str) -> Result<Box<SubrequestChannel>>;
+        /// Whether the server holds a dynamically added worker `name`: its service, or the
+        /// digest it was added with. A test hook.
+        fn has_dynamic_worker_state(self: &InProcessServer, name: &str) -> bool;
         /// Revokes, with `reason` (what failed requests say), every channel `service`, `actor`
         /// and `socket` handed out. The first reason stands.
         fn revoke(self: &InProcessServer, reason: &str);

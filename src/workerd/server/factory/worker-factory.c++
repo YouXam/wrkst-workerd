@@ -1889,6 +1889,16 @@ kj::Maybe<InspectorServiceIsolateRegistrar&> inspectorRegistrar(const WorkerFact
 
 }  // namespace
 
+bool worker_has_wait_until_tasks(const CompiledWorker& worker) {
+  return !worker.getImpl().waitUntilTasks.isEmpty();
+}
+
+kj::Promise<void> worker_wait_until_tasks_empty(const CompiledWorker& worker) {
+  auto& impl = worker.getImpl();
+  // The tasks may outlive the caller's reference to the worker: keep it while they run.
+  return impl.waitUntilTasks.onEmpty().attach(kj::addRef(impl));
+}
+
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,

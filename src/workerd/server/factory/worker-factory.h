@@ -225,6 +225,11 @@ kj::Own<OtlpExporter> factory_new_otlp_exporter(const WorkerFactory& factory,
 kj::Rc<OtlpSpanExporter> otlp_exporter_add_ref(const OtlpExporter& exporter);
 void otlp_exporter_unlink(const OtlpExporter& exporter);
 
+// Whether the worker has `waitUntil()` tasks left to run, and a promise that resolves when it has
+// none: the server's drain lets them finish before the process stops.
+bool worker_has_wait_until_tasks(const CompiledWorker& worker);
+kj::Promise<void> worker_wait_until_tasks_empty(const CompiledWorker& worker);
+
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,

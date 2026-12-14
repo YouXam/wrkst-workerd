@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::rc::Weak;
 use std::time::Duration;
 
 use capnp::message::ReaderOptions;
@@ -651,6 +652,10 @@ pub struct Server {
     actor_configs: ActorConfigs,
     /// What the admin channel added, and the queue the changes run one at a time through.
     admin: AdminState,
+    /// Every worker the run made, for the drain: the graph's, the admin channel's, and the
+    /// workerLoader isolates (which the graph does not hold). Weak: a worker that goes away —
+    /// removed, its loader isolate unloaded — drops out.
+    worker_registry: RefCell<Vec<Weak<WorkerService>>>,
     /// Durable namespaces by `uniqueKey`, for actor tokens.
     namespaces_by_unique_key: HashMap<String, Rc<ActorNamespace>>,
     worker_loaders: RefCell<WorkerLoaders>,
@@ -737,6 +742,49 @@ impl Server {
     #[must_use]
     pub(crate) fn admin(&self) -> &AdminState {
         &self.admin
+    }
+
+    /// Registers `worker` among the run's workers, which the drain waits for.
+    pub(crate) fn register_worker(&self, worker: &Rc<WorkerService>) {
+        self.worker_registry
+            .borrow_mut()
+            .push(Rc::downgrade(worker));
+    }
+
+    /// The run's live workers.
+    fn live_workers(&self) -> Vec<Rc<WorkerService>> {
+        let mut registry = self.worker_registry.borrow_mut();
+        registry.retain(|worker| worker.strong_count() > 0);
+        registry.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Waits until no worker has a `waitUntil()` task left, so that the work requests handed off
+    /// finishes before the process stops. A task may start another (`waitUntil()` inside
+    /// `waitUntil()`), so the wait repeats until a turn finds nothing.
+    pub(crate) async fn drain_wait_until(&self) -> Result<()> {
+        loop {
+            let workers = self.live_workers();
+            let waiting: Vec<_> = workers
+                .iter()
+                .filter(|worker| worker.has_wait_until_tasks())
+                .map(|worker| worker.wait_until_tasks_empty())
+                .collect();
+            if !waiting.is_empty() {
+                for outcome in futures::future::join_all(waiting).await {
+                    outcome?;
+                }
+            }
+            // A finished task's failure surfaces on the loop's next turn: let it before
+            // declaring the drain done.
+            tokio::task::yield_now().await;
+            if !self
+                .live_workers()
+                .iter()
+                .any(|worker| worker.has_wait_until_tasks())
+            {
+                return Ok(());
+            }
+        }
     }
 
     #[must_use]
@@ -1702,6 +1750,7 @@ impl Server {
             services,
             actor_configs,
             admin: AdminState::default(),
+            worker_registry: RefCell::default(),
             namespaces_by_unique_key,
             worker_loaders: RefCell::new(WorkerLoaders::default()),
             cluster,

@@ -55,6 +55,7 @@ use crate::listen::TcpTls;
 use crate::log;
 use crate::services::network::tls_options;
 use crate::services::rewriter::HttpRewriter;
+use crate::tasks::TaskHandle;
 use crate::worker::WorkerService;
 
 /// Where `serve` prints a line for a person.
@@ -160,9 +161,25 @@ fn admin_stream(socket: socket2::Socket) -> Result<kj_rs::KjOwn<kj::io::AsyncIoS
 /// Everything set up before either command diverges: the graph, the listeners, the drain
 /// signal.
 struct Running {
+    /// Goes first: see [`ClearTasksOnDrop`].
+    _tasks: ClearTasksOnDrop,
     server: Rc<Server>,
     listeners: Listeners,
     drain: watch::Sender<bool>,
+    /// The admin RPC's task. Dropping it closes the channel: the drain stops answering, and
+    /// cancels a change in flight (`addWorker`, `removeWorker`).
+    admin: Option<TaskHandle>,
+}
+
+/// Clears the run's background tasks when the run ends — before the server the factory belongs
+/// to, so that a task holding the server (an admin change in flight does) cannot be the last
+/// owner: its release would clear the task set from under the executing task.
+struct ClearTasksOnDrop(Rc<Server>);
+
+impl Drop for ClearTasksOnDrop {
+    fn drop(&mut self) {
+        ffi::factory_clear_tasks(self.0.factory().raw());
+    }
 }
 
 /// Binds the sockets, starts the inspector, builds the service graph, and starts the listeners.
@@ -260,14 +277,14 @@ async fn start(
         #[cfg(not(unix))]
         None => None,
     };
-    if let Some(stream) = admin {
+    let admin_task = admin.map(|stream| {
         let held = Rc::clone(&factory);
-        factory.spawn_detached(async move {
+        factory.spawn(async move {
             if let Err(error) = ffi::factory_accept_admin(held.raw(), stream).await {
                 tracing::warn!("admin channel: {error}");
             }
-        });
-    }
+        })
+    });
     if let Some(started) = options.started.take() {
         // The host reaches an embedded server through its own channels too, so the server serves
         // until the drain even if no socket, trigger or port keeps a listener running.
@@ -282,9 +299,11 @@ async fn start(
     }
 
     Ok(Some(Running {
+        _tasks: ClearTasksOnDrop(Rc::clone(&server)),
         server,
         listeners,
         drain,
+        admin: admin_task,
     }))
 }
 
@@ -526,13 +545,16 @@ pub async fn run(
         shutdown_delay(&factory)?
     };
     let Some(Running {
+        _tasks,
         server,
         mut listeners,
         drain: draining,
+        admin,
     }) = start(factory, options, report, false).await?
     else {
         return Ok(());
     };
+    let mut admin = admin;
 
     // A SIGTERM that arrived while the server started reaches `drain` only once the runtime has
     // polled its drivers, which a start that never had to wait may not have let it do. tokio wakes
@@ -550,6 +572,9 @@ pub async fn run(
     match futures::future::select(serving.as_mut(), drain).await {
         Either::Left((result, _)) => result?,
         Either::Right(((), _)) => {
+            // The admin channel stops answering: a change in flight is cancelled, as the process
+            // is about to stop and the graph will not outlive it.
+            drop(admin.take());
             // A draining instance claims nothing more and hands its clustered objects off,
             // `preventEviction` or not, while it serves on: a request for one waits for it and
             // then goes where it runs next. Then it leaves the cluster, so peers take over what
@@ -632,8 +657,26 @@ pub async fn run(
         }
     }
 
-    // All incoming requests have drained. Stop container-enabled actors so they cannot race
-    // their terminal Docker cleanup, then wait for it while their namespaces remain available.
+    // All incoming requests have drained. The `waitUntil()` work they handed off finishes too,
+    // before the isolates and the containers it may need go away. A cluster node bounds that
+    // wait by its stop deadline, like the container cleanup below; a standalone server waits.
+    let wait_until = server.drain_wait_until();
+    match stop.as_ref().map(|(_, deadlines)| deadlines.stop) {
+        Some(deadline) => {
+            if let Ok(result) = tokio::time::timeout_at(deadline, wait_until).await {
+                result?;
+            } else {
+                tracing::warn!(
+                    "stopping with waitUntil() work in flight at the stop deadline: it ends as \
+                     the process exits"
+                );
+            }
+        }
+        None => wait_until.await?,
+    }
+
+    // Stop container-enabled actors so they cannot race their terminal Docker cleanup, then wait
+    // for it while their namespaces remain available.
     let workers: Vec<_> = server
         .services()
         .filter_map(|(_, service)| service.as_worker().cloned())

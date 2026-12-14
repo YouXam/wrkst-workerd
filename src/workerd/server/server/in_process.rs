@@ -163,6 +163,16 @@ impl InProcessServer {
         *self.admin.borrow_mut() = Some(stream);
     }
 
+    /// Whether the server holds a worker named `name` that the admin channel added — its
+    /// service, or the digest it was added with. A test hook: an `addWorker` cancelled by the
+    /// drain, or one that failed, leaves neither.
+    pub fn has_dynamic_worker_state(&self, name: &str) -> bool {
+        let Some(server) = self.server.borrow().upgrade() else {
+            return false;
+        };
+        server.graph().get(name).is_some() || server.admin().is_dynamic(name)
+    }
+
     /// The next config error or warning the server reports.
     pub async fn next_report(&self) -> ffi::ConfigReport {
         // The borrow lasts one poll. The sender is this server's, so the channel never closes.
