@@ -4827,4 +4827,51 @@ test('cluster: --cluster-addr and --data-dir are refused where they cannot apply
   }
 });
 
+test('cluster: a router says which Worker it has not loaded', async () => {
+  await withCluster(
+    1,
+    async ({ nodes: [node] }) => {
+      const route = async (key) => {
+        const headers = key === undefined ? {} : { 'X-Worker-Route': key };
+        const res = await fetch(`http://127.0.0.1:${node.httpPort}/`, {
+          headers,
+          signal: AbortSignal.timeout(10_000),
+        });
+        return {
+          status: res.status,
+          unloaded: res.headers.get('x-workerd-unloaded'),
+          text: await res.text(),
+        };
+      };
+
+      // A Worker the router places answers, and never sees the header.
+      const placed = await route('known');
+      assert.deepStrictEqual(placed, {
+        status: 200,
+        unloaded: null,
+        text: 'known',
+      });
+
+      // One this instance has not loaded: 503, and the name as the router
+      // resolved it (with the prefix), for the program managing the Workers
+      // to load and send the request again.
+      const unloaded = await route('absent');
+      assert.strictEqual(unloaded.status, 503);
+      assert.strictEqual(unloaded.unloaded, 'tenant/absent');
+
+      // A name no Worker can be made to serve, such as a network service's:
+      // 503 without the header, as loading one would not help.
+      const unservable = await route('internet');
+      assert.strictEqual(unservable.status, 503);
+      assert.strictEqual(unservable.unloaded, null);
+
+      // Without the dispatch header there is no name for the answer to report.
+      const unnamed = await route(undefined);
+      assert.strictEqual(unnamed.status, 503);
+      assert.strictEqual(unnamed.unloaded, null);
+    },
+    { configName: 'router' }
+  );
+});
+
 await runShard();

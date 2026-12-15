@@ -34,13 +34,19 @@
 
 namespace workerd::server {
 
-// Builds the header table once the headers the config's HttpOptions name (injected,
+// The answer of a `workerRouter` whose dispatch header names a Worker this instance has not
+// loaded (`services/router.rs`): a 503 with this header naming it. It is in the table so that the
+// runtime can set it (`UNLOADED_HEADER` there).
+static constexpr kj::StringPtr UNLOADED_HEADER = "x-workerd-unloaded"_kj;
+
+// Builds the header table once that header, the headers the config's HttpOptions name (injected,
 // forwarded-proto and cf blob headers: external servers' first, then sockets') and the headers a
 // `workerRouter` dispatches on are in it. kj writes a table's headers ahead of the others, in the
 // table's order and spelling, so these reach the wire as the config spells them. The names point
 // into the config message.
 static kj::Own<kj::HttpHeaderTable> buildHeaderTable(
     kj::HttpHeaderTable::Builder& builder, config::Config::Reader config) {
+  builder.add(UNLOADED_HEADER);
   auto add = [&](config::HttpOptions::Reader options) {
     for (auto header: options.getInjectRequestHeaders()) builder.add(header.getName());
     for (auto header: options.getInjectResponseHeaders()) builder.add(header.getName());

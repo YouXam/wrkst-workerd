@@ -247,6 +247,25 @@ KJ_TEST("builtin header id outside the enum is rejected") {
   KJ_EXPECT(kj::from<Rust>(host).asChars() == "example.com"_kj.asArray());
 }
 
+KJ_TEST("a header the table names can be set by name") {
+  kj::HttpHeaderTable::Builder builder;
+  builder.add("x-test-header"_kj);
+  auto table = builder.build();
+  kj::HttpHeaders headers(*table);
+  kj::rust::set_header_by_name(*table, headers, "x-test-header", "an unloaded worker");
+
+  auto value =
+      KJ_ASSERT_NONNULL(kj::rust::get_header_by_name(headers, "x-test-header"));
+  KJ_EXPECT(kj::from<Rust>(value).asChars() == "an unloaded worker"_kj.asArray());
+  // The spelling of the table's entry, whichever the caller typed.
+  auto got = KJ_ASSERT_NONNULL(kj::rust::get_header_by_name(headers, "X-Test-Header"));
+  KJ_EXPECT(kj::from<Rust>(got).asChars() == "an unloaded worker"_kj.asArray());
+
+  // A name the table does not have is a bug in the caller, and kj refuses it.
+  KJ_EXPECT_THROW_MESSAGE(
+      "not in the table", kj::rust::set_header_by_name(*table, headers, "x-unknown", "value"));
+}
+
 KJ_TEST("http connect settings") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);

@@ -109,6 +109,16 @@ inline void set_header(HttpHeaders& headers, BuiltinIndicesEnum id, ::rust::Str 
   headers.set(toHeaderId(id), kj::str(value));
 }
 
+// `kj::HttpHeaders::set` by name: the name must be in the table the headers were made from
+// (`kj::HttpHeaderTable::Builder::add`), which is what makes a custom header writable.
+inline void set_header_by_name(
+    const HttpHeaderTable& table, HttpHeaders& headers, ::rust::Str name, ::rust::Str value) {
+  // A copy: every kj::StringPtr is NUL-terminated, and the name comes from Rust without one.
+  // The name is not in the message for the same reason.
+  auto id = KJ_ASSERT_NONNULL(table.stringToId(kj::str(name)), "header not in the table");
+  headers.set(id, kj::str(value));
+}
+
 inline kj::Maybe<::rust::Slice<const kj::byte>> get_header(
     const HttpHeaders& headers, BuiltinIndicesEnum id) {
   auto header = headers.get(toHeaderId(id));

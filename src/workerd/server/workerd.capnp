@@ -616,8 +616,16 @@ struct WorkerRouter {
 
   header @0 :Text;
   # The request header whose value is the target service's name, without `servicePrefix`. It is
-  # removed before the request reaches the Worker. A request without it, with an empty one, or
-  # naming a service that is not a Worker is answered with 503.
+  # removed before the request reaches the Worker. A request without it or with an empty one is
+  # answered with 503; so is one naming a service that is not a Worker, or not a Worker this
+  # process has loaded.
+  #
+  # The last is how the program running this server publishes a Worker without a restart: a
+  # request naming a Worker this process has not loaded is answered with 503 and the header
+  # `x-workerd-unloaded`, whose value is the target's name as this router resolved it (with
+  # `servicePrefix`). The program adds the Worker under that name (`addWorker` on the admin
+  # channel) and sends the request again. A Worker it can never load, such as a network
+  # service's name, is answered with a bare 503.
 
   servicePrefix @1 :Text;
   # Prepended to the header's value to name the target service, so that a header naming bare

@@ -51,6 +51,33 @@ const shortStop :Workerd.Config = (
   ),
 );
 
+# As `config`, its socket a worker router (`services/router.rs`): the header `X-Worker-Route`
+# names the Worker, under `tenant/`, that each request goes to. A name this instance has not
+# loaded is answered 503 with `x-workerd-unloaded`, which is how a program managing the Workers
+# of a cluster (`addWorker`) learns what to load.
+const router :Workerd.Config = (
+  services = [
+    # The harness gives each node a directory of its own for this (`--directory-path`).
+    ( name = "local", disk = ( writable = true, allowDotfiles = true ) ),
+    ( name = "tenant/known",
+      worker = (
+        modules = [
+          ( name = "cluster-route-worker.js", esModule = embed "cluster-route-worker.js" ),
+        ],
+        compatibilityDate = "2026-01-01",
+      )
+    ),
+    ( name = "tenant/internet", network = ( allow = ["public"] ) ),
+    ( name = "ingress",
+      workerRouter = ( header = "X-Worker-Route", servicePrefix = "tenant/" )
+    ),
+  ],
+  sockets = [
+    ( name = "http", address = "*:0", http = (), service = "ingress" ),
+  ],
+  cluster = .cluster,
+);
+
 # As `config`, with a Worker whose Cache API is `cache`, whose entries the nodes share
 # (services/cache-cluster.rs), each spooling them to a directory of its own.
 const cache :Workerd.Config = (

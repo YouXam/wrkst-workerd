@@ -1307,15 +1307,19 @@ void expectRoute(TestServer& test, kj::StringPtr route, kj::StringPtr expected) 
   conn.recvHttp200(expected);
 }
 
-// A request through the `X-Worker-Route` of `test`'s worker router, which no Worker answers.
+// A request through the `X-Worker-Route` of `test`'s worker router, naming the Worker `route`,
+// which this instance has not loaded: a 503 that names it, so that the program running this
+// server can add it and send the request again.
 void expectRouteUnavailable(TestServer& test, kj::StringPtr route) {
   auto conn = test.connect("test-addr");
   conn.send(kj::str("GET / HTTP/1.1\nHost: example.com\nX-Worker-Route: ", route, "\n\n"));
-  conn.recv(R"(
-    HTTP/1.1 503 Service Unavailable
-    Content-Length: 19
-
-    Service Unavailable)"_blockquote);
+  conn.recv(kj::str("HTTP/1.1 503 Service Unavailable\n"
+                    "Content-Length: 19\n"
+                    "x-workerd-unloaded: dynamic/",
+      route,
+      "\n"
+      "\n"
+      "Service Unavailable"));
 }
 
 KJ_TEST("Server: admin RPC atomically adds routable workers with complete bindings") {
@@ -2465,6 +2469,19 @@ KJ_TEST("Server: worker router dispatches by header") {
 
       Service Unavailable)"_blockquote);
   };
+  // A request whose header names `route` (which the router prefixes with `tenant/`), no Worker
+  // here: the 503 names it, as the router resolved it.
+  auto expectUnloaded = [&](kj::StringPtr route) {
+    auto conn = test.connect("test-addr");
+    conn.send(kj::str("GET / HTTP/1.1\nHost: example.com\nX-Worker-Route: ", route, "\n\n"));
+    conn.recv(kj::str("HTTP/1.1 503 Service Unavailable\n"
+                      "Content-Length: 19\n"
+                      "x-workerd-unloaded: tenant/",
+        route,
+        "\n"
+        "\n"
+        "Service Unavailable"));
+  };
 
   expectWorker("Alpha_Worker@canary", "alpha");
   expectWorker("beta-route", "beta");
@@ -2481,9 +2498,12 @@ KJ_TEST("Server: worker router dispatches by header") {
   )"_blockquote);
   duplicateHeader.recvHttp200("alpha");
 
+  // No dispatch header: a bare 503, as a program that sent none cannot be told a name.
   expectUnavailable(kj::none);
-  expectUnavailable("../internet"_kj);
-  expectUnavailable("missing"_kj);
+  // A name no Worker has, with the prefix the router prepends: the 503 says which.
+  expectUnloaded("../internet"_kj);
+  expectUnloaded("missing"_kj);
+  // A service that is no Worker, such as a network's: a bare 503, as loading one would not help.
   expectUnavailable("system-route"_kj);
 }
 

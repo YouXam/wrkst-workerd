@@ -119,6 +119,12 @@ pub mod ffi {
         unsafe fn clone_shallow(this_: &HttpHeaders) -> KjOwn<HttpHeaders>;
         fn clear_headers(this_: Pin<&mut HttpHeaders>);
         fn set_header(this_: Pin<&mut HttpHeaders>, id: BuiltinIndicesEnum, value: &str);
+        fn set_header_by_name(
+            table: &HttpHeaderTable,
+            this_: Pin<&mut HttpHeaders>,
+            name: &str,
+            value: &str,
+        );
         unsafe fn get_header<'a>(
             this_: &'a HttpHeaders,
             id: BuiltinIndicesEnum,
@@ -357,6 +363,13 @@ impl<'a> Headers<'a> {
 
     pub fn set(&mut self, id: HeaderId, value: &str) {
         ffi::set_header(self.own.as_mut(), id, value);
+    }
+
+    /// Set a header by its name: one registered in the table the headers were made from
+    /// (`kj::HttpHeaderTable::Builder::add`), such as a name the config gives. Fails for a
+    /// name the table does not have.
+    pub fn set_by_name(&mut self, table: &HeaderTable, name: &str, value: &str) {
+        ffi::set_header_by_name(table, self.own.as_mut(), name, value);
     }
 
     /// Remove all headers, leaving the collection empty. This is a destructive operation; after

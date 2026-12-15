@@ -9,9 +9,12 @@
 //! rewriting one header value.
 //!
 //! The router forwards `fetch` and `connect` and nothing else, as the old server did, and answers
-//! a request it cannot place with 503. The header it dispatches on is removed before the request
-//! reaches the Worker: the Worker cannot tell the router is there, and a subrequest cannot be
-//! steered to another Worker by naming it in that header.
+//! a request it cannot place with 503. A request whose header names a Worker this instance has
+//! not loaded is answered with `503` and [`UNLOADED_HEADER`] naming it, so that the program
+//! running this server can load the Worker (`addWorker`) and send the request again; one whose
+//! header names nothing is answered with a bare 503. The header it dispatches on is removed
+//! before the request reaches the Worker: the Worker cannot tell the router is there, and a
+//! subrequest cannot be steered to another Worker by naming it in that header.
 
 use std::cell::RefCell;
 use std::pin::Pin;
@@ -54,6 +57,13 @@ use crate::services::not_transferable;
 use crate::services::send_error;
 use crate::services::unsupported;
 
+/// The response header of a request whose dispatch header names a Worker this instance has not
+/// loaded.
+///
+/// Its value is the name, as the router resolved it (with the prefix). The same name is in the
+/// header table (`buildHeaderTable` in the factory) so that it can be set.
+pub const UNLOADED_HEADER: &str = "x-workerd-unloaded";
+
 /// A `workerRouter` service: the header to read, the prefix to prepend to its value, and the
 /// server whose services the result names. Shared with each request it starts.
 pub struct WorkerRouter(Rc<Inner>);
@@ -65,6 +75,20 @@ struct Inner {
     /// The server the header's value names, set once it exists: the services are built before it,
     /// and a Worker may be declared after the router.
     server: RefCell<Option<Weak<Server>>>,
+}
+
+/// What a request's dispatch header names.
+enum Placement {
+    /// A Worker this instance has loaded.
+    Placed(Rc<dyn Channel>),
+    /// Nothing: no dispatch header, or an empty one.
+    Unnamed,
+    /// A Worker this instance has not loaded now: the program running it may load one under
+    /// that name, and send the request again.
+    Unloaded(String),
+    /// A name that is no Worker and never will be, such as a network's: loading one would not
+    /// make the request placeable.
+    Unservable,
 }
 
 impl WorkerRouter {
@@ -86,16 +110,28 @@ impl WorkerRouter {
 }
 
 impl Inner {
-    /// The channel a request's headers name, if they name a service that is a Worker.
-    fn target(&self, headers: HeadersRef<'_>) -> Option<Rc<dyn Channel>> {
-        let suffix = headers.get_by_name(&self.header)?;
-        if suffix.is_empty() {
-            return None;
+    /// What a request's dispatch header names.
+    fn place(&self, headers: HeadersRef<'_>) -> Placement {
+        let name = headers
+            .get_by_name(&self.header)
+            .and_then(|suffix| std::str::from_utf8(suffix).ok())
+            .filter(|suffix| !suffix.is_empty())
+            .map(|suffix| format!("{}{suffix}", self.prefix));
+        let Some(name) = name else {
+            return Placement::Unnamed;
+        };
+        let Some(server) = self.server.borrow().as_ref().and_then(Weak::upgrade) else {
+            return Placement::Unloaded(name);
+        };
+        if let Some(channel) = server.worker_channel(&name) {
+            return Placement::Placed(channel);
         }
-        let suffix = std::str::from_utf8(suffix).ok()?;
-        let name = format!("{}{suffix}", self.prefix);
-        let server = self.server.borrow().as_ref()?.upgrade()?;
-        server.worker_channel(&name)
+        // A name the graph has and the router cannot place: a network's, say. No Worker can be
+        // loaded under it, so the answer does not name it.
+        if server.graph().get(&name).is_some() {
+            return Placement::Unservable;
+        }
+        Placement::Unloaded(name)
     }
 
     fn table(&self) -> &kj::http::HeaderTable {
@@ -143,11 +179,6 @@ impl RouterRequest {
             .take()
             .ok_or_else(|| kj::failed!("a router request handles one event"))
     }
-
-    /// The target the request names, or `None` when the router cannot place it.
-    fn target(&self, headers: HeadersRef<'_>) -> Option<Rc<dyn Channel>> {
-        self.router.target(headers)
-    }
 }
 
 #[async_trait::async_trait(?Send)]
@@ -162,10 +193,20 @@ impl Service for RouterRequest {
     ) -> ServiceResult {
         // The metadata is taken first: the headers below borrow the router for the event.
         let metadata = self.metadata()?;
-        let table = self.router.table();
-        let Some(target) = self.target(headers) else {
-            send_error(response, 503, "Service Unavailable", &Headers::new(table)).await?;
-            return Ok(());
+        let target = match self.router.place(headers) {
+            Placement::Placed(target) => target,
+            Placement::Unnamed | Placement::Unservable => {
+                let table = self.router.table();
+                send_error(response, 503, "Service Unavailable", &Headers::new(table)).await?;
+                return Ok(());
+            }
+            Placement::Unloaded(name) => {
+                let table = self.router.table();
+                let mut answer = Headers::new(table);
+                answer.set_by_name(table, UNLOADED_HEADER, &name);
+                send_error(response, 503, "Service Unavailable", &answer).await?;
+                return Ok(());
+            }
         };
         let forwarded = self.router.forwarded(headers)?;
         let headers = HeadersRef::from(&*forwarded);
@@ -185,10 +226,20 @@ impl Service for RouterRequest {
     ) -> ServiceResult {
         // The metadata is taken first: the headers below borrow the router for the event.
         let metadata = self.metadata()?;
-        let table = self.router.table();
-        let Some(target) = self.target(headers) else {
-            response.reject(503, "Service Unavailable", &Headers::new(table), None)?;
-            return Ok(());
+        let target = match self.router.place(headers) {
+            Placement::Placed(target) => target,
+            Placement::Unnamed | Placement::Unservable => {
+                let table = self.router.table();
+                response.reject(503, "Service Unavailable", &Headers::new(table), None)?;
+                return Ok(());
+            }
+            Placement::Unloaded(name) => {
+                let table = self.router.table();
+                let mut answer = Headers::new(table);
+                answer.set_by_name(table, UNLOADED_HEADER, &name);
+                response.reject(503, "Service Unavailable", &answer, None)?;
+                return Ok(());
+            }
         };
         let forwarded = self.router.forwarded(headers)?;
         let headers = HeadersRef::from(&*forwarded);
