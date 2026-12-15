@@ -589,19 +589,27 @@ impl ClusterNode {
         Ready(Rc::clone(self))
     }
 
-    /// Starts draining: this instance claims nothing more, and its stop's deadlines run from now.
-    pub fn start_draining(&self) -> Deadlines {
+    /// When the phases of a handoff that starts now end, on this instance's stop timeout: a
+    /// stop's own, and a removed Worker's, which does not drain the instance.
+    pub fn handoff_deadlines(&self) -> Deadlines {
         let now = Instant::now();
         let at = |ms| now + Duration::from_millis(ms);
-        let deadlines = Deadlines {
+        Deadlines {
             in_flight: at(self.budget.in_flight_ms()),
             handoff: at(self.budget.handoff_ms()),
             release: at(self.budget.release_ms()),
+            // Leaving the cluster waits for the read leases this instance granted to run out. A
+            // stop reads it, and a removal's handoff, which does not leave, does not.
             leave: at(self.leave_wait_ms.get()),
             grace: at(self.budget.grace_ms()),
             connections: at(self.budget.connections_ms()),
             stop: at(self.budget.stop_ms),
-        };
+        }
+    }
+
+    /// Starts draining: this instance claims nothing more, and its stop's deadlines run from now.
+    pub fn start_draining(&self) -> Deadlines {
+        let deadlines = self.handoff_deadlines();
         self.deadlines.set(Some(deadlines));
         self.cluster.start_draining();
         let cluster = Rc::clone(&self.cluster);

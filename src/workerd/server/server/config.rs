@@ -63,6 +63,7 @@ use crate::channels::WorkerInterface;
 use crate::cluster::ClusterNode;
 use crate::cluster::PeerSession;
 use crate::cluster::SessionService;
+use crate::cluster::not_delivered;
 use crate::listen::loopback::Loopback;
 use crate::loader::WorkerLoaderNamespace;
 use crate::services::DiskDirectoryService;
@@ -2354,6 +2355,10 @@ pub enum ActorKey<'a> {
 }
 
 impl ServerHandle {
+    /// A cluster peer's request for an object it routes here. The peer read a leader record
+    /// naming this instance; one this instance cannot honour — its Worker is not loaded (yet),
+    /// or was removed and the record not yet released — is answered as not delivered, since
+    /// nothing ran: the caller may send the request again, to wherever the object leads then.
     pub(crate) fn resolve_peer_actor(
         &self,
         session: &PeerSession,
@@ -2363,15 +2368,16 @@ impl ServerHandle {
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
         let namespace = server
-            .debug_service(service_name)?
+            .debug_service(service_name)
+            .map_err(not_delivered)?
             .as_worker()
             .and_then(|worker| worker.namespace(class_name))
             .filter(|namespace| namespace.cluster().is_some())
             .ok_or_else(|| {
-                kj::failed!(
+                not_delivered(kj::failed!(
                     "jsg.Error: no clustered Durable Object class \"{class_name}\" in \
                      \"{service_name}\""
-                )
+                ))
             })?;
         let id = ffi::actor_id_from_hex(actor_id)?;
         let session = Rc::clone(&session.requests);

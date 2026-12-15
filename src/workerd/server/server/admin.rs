@@ -24,6 +24,7 @@ use kj_rs::KjMaybe;
 use workerd_capnp::worker;
 
 use crate::Result;
+use crate::actor;
 use crate::bridge::ffi;
 use crate::bridge::ffi::AddWorkerOutcome;
 use crate::bridge::ffi::RemoveWorkerOutcome;
@@ -394,9 +395,22 @@ impl Server {
     }
 
     /// Waits, in the background, for the removed `worker`'s requests and `waitUntil()` tasks to
-    /// finish, then unlinks it: its channels (and the references to the graph) go, and the worker
-    /// is destroyed. Cancelled by the server's teardown, the wait still unlinks.
+    /// finish, hands off the clustered objects it leads, then unlinks it: its channels (and the
+    /// references to the graph) go, and the worker is destroyed. Cancelled by the server's
+    /// teardown, the wait still unlinks.
     fn drain_removed_worker(self: &Rc<Self>, worker: Rc<WorkerService>) {
+        // A clustered worker's objects are this instance's to lead; released before it goes, they
+        // are peers' now, where a leader record outliving the worker would send their requests to
+        // an instance that cannot serve them until its lease expires.
+        let handoff = self.cluster().map(|node| {
+            let namespaces: Vec<_> = worker
+                .namespaces()
+                .into_iter()
+                .map(|(_, namespace)| namespace)
+                .filter(|namespace| namespace.cluster().is_some())
+                .collect();
+            (node.handoff_deadlines(), namespaces)
+        });
         // The guard is made before the task is spawned: a cancelled task may never be polled,
         // and the worker still unlinks.
         let unlink = UnlinkOnDrop(Rc::clone(&worker));
@@ -422,6 +436,11 @@ impl Server {
                 if !worker.has_active_requests() && !worker.has_wait_until_tasks() {
                     break;
                 }
+            }
+            if let Some((deadlines, namespaces)) = handoff
+                && !namespaces.is_empty()
+            {
+                actor::hand_off_all(&namespaces, deadlines).await;
             }
             // A turn of its own, so the teardown cannot run inside the turn that finished the
             // worker's last request.

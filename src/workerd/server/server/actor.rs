@@ -488,15 +488,15 @@ impl ActorNamespace {
         }
     }
 
-    /// Stops every actor that is left as this instance's handoff ends; peers take them over
-    /// once it left the cluster. Any request still in flight is cancelled, as it could not
+    /// Stops every actor that is left as this instance's handoff ends (a stop's, or a Worker's
+    /// removal); peers take them over. Any request still in flight is cancelled, as it could not
     /// commit once a peer leads the object. A later request that still reaches one here, through
     /// a stub or a peer that found it here, started nothing: it is answered as `moved`, so that
     /// it can follow the actor to its next leader. Those left at `until` are left as they are
     /// (`stop_all`).
     pub async fn release_all(&self, until: Instant) {
         self.stop_all(Some(until), |key, container| {
-            let left = moved(&format!("{key}: this node is draining"));
+            let left = moved(&format!("{key}: this instance is handing it off"));
             container.abort_then(container.cancelled(), Some(left));
         })
         .await;
@@ -2398,6 +2398,10 @@ impl Channel for ActorChannel {
 /// to take over once this instance left the cluster, until the release deadline. Objects still
 /// running then must keep this instance a member: a peer that took one over would run it
 /// alongside them.
+///
+/// A worker the admin channel removes hands off its own namespaces this way, on the same budget,
+/// so that its objects are peers' before the worker goes, rather than after this instance's lease
+/// expires.
 pub async fn hand_off_all(namespaces: &[Rc<ActorNamespace>], deadlines: Deadlines) -> bool {
     let slots = Rc::new(tokio::sync::Semaphore::new(HANDOFFS_AT_ONCE));
     let mut handoffs: Vec<_> = namespaces
