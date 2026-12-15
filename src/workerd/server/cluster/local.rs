@@ -37,25 +37,26 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use cluster::Body;
-use cluster::Entry;
-use cluster::Error;
-use cluster::Guard;
-use cluster::Headers;
-use cluster::Object;
-use cluster::Page;
-use cluster::Payload;
-use cluster::Range;
-use cluster::Result;
-use cluster::Store;
-use cluster::Version;
-use cluster::Written;
-use cluster::hex;
-use cluster::md5;
-use cluster::refused;
 use futures::StreamExt;
 use serde_json::Value as Json;
 use serde_json::json;
+
+use super::Body;
+use super::Entry;
+use super::Error;
+use super::Guard;
+use super::Headers;
+use super::Object;
+use super::Page;
+use super::Payload;
+use super::Range;
+use super::Result;
+use super::Store;
+use super::Version;
+use super::Written;
+use super::hex;
+use super::md5;
+use super::refused;
 
 /// The chunks a read streams a body in.
 const CHUNK: usize = 64 << 10;
@@ -304,7 +305,7 @@ impl Local {
             return Ok(None);
         }
         object.version = Version::new(random());
-        object.modified_ms = cluster::now_ms();
+        object.modified_ms = super::now_ms();
         let meta = Meta {
             key: key.to_owned(),
             object: object.clone(),
@@ -629,7 +630,7 @@ impl Local {
         }
         let digests = chosen
             .iter()
-            .flat_map(|p| cluster::unhex(p.0).unwrap_or_default());
+            .flat_map(|p| super::unhex(p.0).unwrap_or_default());
         let etag = format!(
             "{}-{}",
             hex(&md5(&digests.collect::<Vec<_>>())),

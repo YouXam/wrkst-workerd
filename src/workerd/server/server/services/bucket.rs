@@ -21,8 +21,6 @@
 //! metadata as `x-meta-<name>`. A refusal is JSON, `{code, message}`, with
 //! S3's code.
 
-mod local;
-
 use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -121,7 +119,7 @@ pub fn make_bucket_service(
         Home::Cluster(node) => node.cluster.services(&path),
         Home::Disk(disk) => {
             let root = disk.join(&path);
-            let store = local::Local::open(&root, conf.get_min_part_size());
+            let store = cluster::Local::open(&root, conf.get_min_part_size());
             let store = store.map_err(|e| kj::failed!("{}: {e}", root.display()))?;
             Bucket::new(store, "")
         }

@@ -4,10 +4,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use cluster::Bucket;
 use futures::executor::block_on;
 
 use super::*;
+use crate::Bucket;
 
 /// The least size of a part but the last, as S3's.
 const MIN_PART: u64 = 5 << 20;

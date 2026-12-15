@@ -57,6 +57,7 @@ mod http;
 mod keeper;
 mod leader;
 mod leadership;
+mod local;
 mod log;
 #[cfg(test)]
 mod log_tests;
@@ -90,6 +91,7 @@ pub use leader::Layout;
 pub use leader::Leaders;
 pub use leadership::Claim;
 pub use leadership::Leadership;
+pub use local::Local;
 pub use log::DB;
 pub use log::facet_path;
 pub use log::facet_prefix;

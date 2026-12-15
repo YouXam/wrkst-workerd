@@ -36,6 +36,7 @@ wd_rust_crate(
         "@crates_vendor//hyper",
         "@crates_vendor//hyper-util",
         "@crates_vendor//nix",
+        "@crates_vendor//rand",
         "@crates_vendor//ring",
         "@crates_vendor//rustls",
         "@crates_vendor//rustls-platform-verifier",
