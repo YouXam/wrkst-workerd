@@ -45,6 +45,7 @@ use crate::keeper::Within;
 use crate::leader::Layout;
 use crate::leader::Leaders;
 use crate::leadership::Led;
+use crate::local::Local;
 use crate::namespace_hash;
 use crate::s3::S3;
 
@@ -575,24 +576,47 @@ const TIER_INTERVAL: Duration = Duration::from_secs(2);
 /// How often a release checks whether an object's eviction ended.
 const BUSY_POLL: Duration = Duration::from_millis(10);
 
+/// The least size of a multipart upload's part but the last, as S3's: a
+/// `file://` store keeps uploads for the R2 calls but makes none.
+const PART_SIZE: u64 = 5 << 20;
+
 /// The cluster's part of the bucket `url` names, under the layout's version.
 ///
-/// `url` is `s3://<bucket>/<prefix>` (`s3.rs`) or `gs://<bucket>/<prefix>`
-/// (`gcs.rs`); every key of the layout is relative to what this answers.
-/// `options` are `name=value` (see `S3::new` and `Gcs::new`).
+/// `url` is `s3://<bucket>/<prefix>` (`s3.rs`), `gs://<bucket>/<prefix>`
+/// (`gcs.rs`) or `file://<directory>` (`local.rs`, a directory on this
+/// machine's disks, made if missing); every key of the layout is relative to
+/// what this answers. `options` are `name=value` (see `S3::new` and
+/// `Gcs::new`); the other schemes take none.
 pub fn open_bucket(url: &str, options: &[String]) -> Result<Bucket> {
     let options: Vec<_> = options
         .iter()
         .filter_map(|option| option.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
+    if let Some(directory) = url.strip_prefix("file://") {
+        let expected = Error::Config(format!(
+            "{url}: expected file:///<absolute directory>, a directory on this machine"
+        ));
+        if !options.is_empty() {
+            return Err(Error::Config(format!(
+                "{url}: a file:// bucket takes no bucketOptions, but {} is set",
+                options[0].0
+            )));
+        }
+        if !Path::new(directory).is_absolute() {
+            return Err(expected);
+        }
+        let store = Local::open(Path::new(directory), PART_SIZE)?;
+        return Ok(Bucket::new(store, FORMAT));
+    }
     if url.starts_with("gs://") {
         let (gcs, prefix) = Gcs::new(url, &options)?;
         return Ok(Bucket::new(gcs, &format!("{prefix}/{FORMAT}")));
     }
     if !url.starts_with("s3://") {
         return Err(Error::Config(format!(
-            "{url}: expected s3://<bucket>/<prefix> or gs://<bucket>/<prefix>"
+            "{url}: expected s3://<bucket>/<prefix>, gs://<bucket>/<prefix> or \
+             file:///<absolute directory>"
         )));
     }
     let (s3, prefix) = S3::new(url, &options)?;

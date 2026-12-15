@@ -306,3 +306,161 @@ fn a_timed_out_list_round_stalls_routes() {
         assert!(!a.registry.stalled());
     });
 }
+
+/// A directory on this machine's disks holds the cluster's state: `file://` opens it, as the
+/// `bucket` service's own store, and two instances sharing it see each other's writes at once,
+/// with the preconditions `check_conditional_writes` demands.
+#[test]
+fn a_file_bucket_is_a_directory_the_instances_share() {
+    let dir =
+        std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let dir = dir.join(format!(
+        "cluster-file-{}",
+        crate::hex(&rand::random::<[u8; 8]>())
+    ));
+    let url = format!("file://{}", dir.display());
+
+    // A relative path and a setting are refused, before anything is written.
+    let expected = |result: Result<Bucket>| {
+        let Err(Error::Config(message)) = result else {
+            panic!("{url}: expected a config error");
+        };
+        message
+    };
+    {
+        let message = expected(super::open_bucket("file://relative/dir", &[]));
+        assert!(
+            message.contains("file:///<absolute directory>"),
+            "{message}"
+        );
+        let message = expected(super::open_bucket(&url, &["aws_region=auto".into()]));
+        assert!(message.contains("takes no bucketOptions"), "{message}");
+    }
+
+    block_on(async {
+        let bucket = super::open_bucket(&url, &[]).unwrap();
+        check_conditional_writes(&bucket, "nodes/probe", Duration::ZERO)
+            .await
+            .unwrap();
+
+        // A second instance opens the same directory: its own store, its own lock.
+        let other = super::open_bucket(&url, &[]).unwrap();
+        assert!(
+            bucket
+                .put_if("nodes/a", b"a".to_vec(), Guard::Absent)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let (body, version) = other.get("nodes/a").await.unwrap().unwrap();
+        assert_eq!(body, b"a");
+        // The version `other` read is what a guarded write there replaces; a second one under
+        // the same guard is refused.
+        let replaced = other
+            .put_if("nodes/a", b"b".to_vec(), Guard::Match(version.clone()))
+            .await
+            .unwrap();
+        assert!(replaced.is_some());
+        assert!(
+            bucket
+                .put_if("nodes/a", b"c".to_vec(), Guard::Match(version))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(bucket.get("nodes/a").await.unwrap().unwrap().0, b"b");
+        // Absent refuses an object that exists, and the listing answers what both wrote.
+        assert!(
+            other
+                .put_if("nodes/a", b"d".to_vec(), Guard::Absent)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let keys: Vec<_> = bucket
+            .list("nodes/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        assert_eq!(keys, ["nodes/a"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+/// The local store's own latency, at the sizes a cluster's state reaches: every call the cluster
+/// makes is one of these. Printed, not asserted but for the round trip: the numbers size a
+/// `file://` bucket for the deployments that consider one (K1 in T72c.md). A listing reads every
+/// object's index, so it is the one that grows with the state.
+#[test]
+fn a_file_store_latency() {
+    const OBJECTS: usize = 1_000;
+    const LISTS: usize = 10;
+    let dir =
+        std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let dir = dir.join(format!(
+        "cluster-file-latency-{}",
+        crate::hex(&rand::random::<[u8; 8]>())
+    ));
+    let url = format!("file://{}", dir.display());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let bucket = super::open_bucket(&url, &[]).unwrap();
+        let mut put = Vec::new();
+        for i in 0..OBJECTS {
+            let body = format!(
+                r#"{{"node":"node{i}","expires_ms":{},"address":"127.0.0.1:1"}}"#,
+                1_700_000_000_000u64 + i as u64
+            );
+            let start = std::time::Instant::now();
+            assert!(
+                bucket
+                    .put_if(&format!("nodes/{i}.json"), body.into_bytes(), Guard::Absent)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            put.push(start.elapsed());
+        }
+        let mut get = Vec::new();
+        for i in 0..OBJECTS {
+            let start = std::time::Instant::now();
+            let (body, _) = bucket
+                .get(&format!("nodes/{i}.json"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(body.len() > 1);
+            get.push(start.elapsed());
+        }
+        let mut list = Vec::new();
+        for _ in 0..LISTS {
+            let start = std::time::Instant::now();
+            assert_eq!(bucket.list("nodes/").await.unwrap().len(), OBJECTS);
+            list.push(start.elapsed());
+        }
+        let summary = |name: &str, mut spans: Vec<std::time::Duration>| {
+            spans.sort();
+            let micros = |span: std::time::Duration| span.as_secs_f64() * 1e6;
+            // The span at `percent` of them, which the rounding never puts past the last.
+            let at =
+                |percent: usize| micros(spans[(spans.len() - 1).min(spans.len() * percent / 100)]);
+            let mean =
+                spans.iter().sum::<std::time::Duration>() / u32::try_from(spans.len()).unwrap_or(1);
+            println!(
+                "file store, {OBJECTS} objects: {name} {:.0} us mean, p50 {:.0}, p99 {:.0}",
+                micros(mean),
+                at(50),
+                at(99)
+            );
+        };
+        summary("put_if Absent", put);
+        summary("get", get);
+        summary(&format!("list nodes/ ({LISTS} lists)"), list);
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}

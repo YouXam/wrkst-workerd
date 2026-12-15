@@ -136,7 +136,8 @@ struct ClusterConfig {
   # Each Durable Object runs on one instance at a time, its leader; any instance routes requests
   # for it there.
   #
-  # The cluster's shared state lives in a bucket, S3-compatible or Google Cloud Storage (`bucket`):
+  # The cluster's shared state lives in a bucket, S3-compatible or Google Cloud Storage (`bucket`),
+  # or in a directory this machine's file system shares (`file://`):
   # each instance renews a lease record naming its address, and each Durable Object's leader is a
   # record claimed by a conditional write. Taking an object over from a leader whose lease expired
   # bumps its leadership epoch. Instances need no shared filesystem:
@@ -224,7 +225,12 @@ struct ClusterConfig {
 
   bucket @0 :Text;
   # The bucket that holds the cluster's shared state: `s3://bucket/prefix` for S3 or an
-  # S3-compatible store (R2, MinIO), or `gs://bucket/prefix` for Google Cloud Storage. Give the
+  # S3-compatible store (R2, MinIO), `gs://bucket/prefix` for Google Cloud Storage, or
+  # `file:///<absolute directory>` for a directory on this machine's disks, made if missing. A
+  # `file://` bucket is for development and tests, and for a cluster of one machine: it is the
+  # `bucket` service's local store (`src/workerd/server/cluster/local.rs`), with S3's semantics
+  # kept by one lock file that serializes the instances' conditional writes. Its calls write to
+  # the disk synchronously, so a large one holds the instance's event loop while it lands. Give the
   # bucket a lifecycle rule that aborts incomplete multipart uploads: a `bucket` service's upload
   # that is never completed or aborted, such as an R2 put cut off mid-stream, otherwise keeps its
   # parts, and their storage, forever.
@@ -274,11 +280,11 @@ struct ClusterConfig {
   # ECS task role's (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`). It replaces them before they
   # expire. A full URI over plain HTTP must be on a loopback address or the EKS or ECS endpoint.
   #
-  # A `gs://` bucket takes no settings: any setting is an error that stops the instance, as
-  # `workerd deploy --endpoint` or `--region` is for the command. The `AWS_*` environment
-  # variables do not apply to it.
+  # A `gs://` or `file://` bucket takes no settings: any setting is an error that stops the
+  # instance, as `workerd deploy --endpoint` or `--region` is for the command. The `AWS_*`
+  # environment variables do not apply to them.
   #
-  # For either scheme, an entry without `=` is ignored.
+  # For every scheme, an entry without `=` is ignored.
 
   address @2 :Text;
   # Where this instance listens for other instances: `host:port`, a port of 0 for an ephemeral

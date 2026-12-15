@@ -1,0 +1,29 @@
+# Copyright (c) 2026 Cloudflare, Inc.
+# Licensed under the Apache 2.0 license found in the LICENSE file or at:
+#     https://opensource.org/licenses/Apache-2.0
+
+# `cluster-node.wd-test`'s node, its cluster's state in a directory on this machine's disks, whose
+# URL the test passes in WORKERD_CLUSTER_BUCKET (`file:///<directory>`).
+
+using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    ( name = "do-storage",
+      disk = (
+        writable = true,
+        allowDotfiles = true,
+      )
+    ),
+  ],
+
+  sockets = [
+    ( name = "http", address = "*:0", http = (), service = "main" ),
+  ],
+
+  cluster = (
+    bucket = "file:///unused",
+    address = "127.0.0.1:0",
+    key = "test-cluster-shared-secret-of-32-bytes",
+  ),
+);

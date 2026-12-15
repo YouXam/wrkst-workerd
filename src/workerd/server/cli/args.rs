@@ -282,14 +282,17 @@ impl DeployArgs {
     /// Build the bucket options used by the instances' `cluster.bucketOptions` setting. A gs://
     /// bucket takes none, so it refuses `--endpoint` and `--region`.
     pub fn bucket_options(&self) -> Result<Vec<String>, String> {
-        if self.bucket.starts_with("gs://") {
+        let scheme = ["gs://", "file://"]
+            .into_iter()
+            .find(|scheme| self.bucket.starts_with(scheme));
+        if let Some(scheme) = scheme {
             let set = [
                 ("--endpoint", self.endpoint.is_some()),
                 ("--region", self.region.is_some()),
             ];
             if let Some((flag, _)) = set.iter().find(|(_, set)| *set) {
                 return Err(format!(
-                    "{flag} is for an s3:// bucket. Remove it for the gs:// bucket."
+                    "{flag} is for an s3:// bucket. Remove it for the {scheme} bucket."
                 ));
             }
         }
@@ -309,18 +312,25 @@ fn parse_seconds(param: &str) -> Result<Duration, &'static str> {
     }
 }
 
-/// Parse `--bucket` as `s3://<bucket>[/<prefix>]` or `gs://<bucket>[/<prefix>]`. The bucket
-/// client uses the same format for `cluster.bucket`.
+/// Parse `--bucket` as `s3://<bucket>[/<prefix>]`, `gs://<bucket>[/<prefix>]` or
+/// `file:///<absolute directory>`. The bucket client uses the same format for
+/// `cluster.bucket`.
 fn parse_bucket(param: &str) -> Result<String, &'static str> {
+    const FORMATS: &str = "expected s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>] or \
+                           file:///<absolute directory>";
+    if let Some(directory) = param.strip_prefix("file://") {
+        if !directory.starts_with('/') || directory.contains(char::is_whitespace) {
+            return Err(FORMATS);
+        }
+        return Ok(param.to_owned());
+    }
     let rest = param
         .strip_prefix("s3://")
         .or_else(|| param.strip_prefix("gs://"))
-        .ok_or("expected s3://<bucket>[/<prefix>] or gs://<bucket>[/<prefix>]")?;
+        .ok_or(FORMATS)?;
     let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
     if bucket.is_empty() || bucket.contains(char::is_whitespace) {
-        return Err(
-            "expected a bucket name in s3://<bucket>[/<prefix>] or gs://<bucket>[/<prefix>]",
-        );
+        return Err(FORMATS);
     }
     Ok(param.to_owned())
 }

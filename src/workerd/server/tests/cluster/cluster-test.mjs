@@ -716,6 +716,131 @@ class FakeS3 {
   }
 }
 
+// A bucket that is a directory on this machine's disks: what `file://` opens, the local store
+// (src/workerd/server/cluster/local.rs) the `bucket` service uses on a `localDisk`. Its layout,
+// which the checks below read and write:
+//
+//   objects/<md5 of key>: the object's key, size, ETag, version and blobs, as JSON
+//   blobs/<id>: an object's bytes, never rewritten
+//
+// The keys are under `v1/`, the cluster layout's version, as the fake S3's are under
+// `cluster/v1/`.
+class FileBucket {
+  #dir;
+
+  // The bucket of a test's root directory, made empty.
+  static async fresh(root) {
+    const dir = join(root, 'bucket');
+    await mkdir(dir, { recursive: true });
+    return new FileBucket(dir);
+  }
+
+  constructor(dir) {
+    this.#dir = dir;
+  }
+
+  // Where a node finds it: WORKERD_CLUSTER_BUCKET overrides the config's bucket.
+  get env() {
+    return { WORKERD_CLUSTER_BUCKET: this.url };
+  }
+
+  get url() {
+    return `file://${this.#dir}`;
+  }
+
+  // The keys under `prefix` in the cluster's bucket.
+  async list(prefix) {
+    const under = `v1/${prefix}`;
+    const keys = (await this.#objects())
+      .map((object) => object.key)
+      .filter((key) => key.startsWith(under))
+      .map((key) => key.slice('v1/'.length));
+    return keys.sort();
+  }
+
+  async bytes(key) {
+    const object = await this.#meta(`v1/${key}`);
+    if (object === null) return null;
+    const blobs = object.blobs.map(([id]) => readFile(join(this.#dir, 'blobs', id)));
+    return Buffer.concat(await Promise.all(blobs));
+  }
+
+  async get(key) {
+    const bytes = await this.bytes(key);
+    return bytes === null ? null : bytes.toString('utf8');
+  }
+
+  // Writes `body` at `key`, as the store would.
+  async put(key, body) {
+    const id = randomBytes(16).toString('hex');
+    const bytes = Buffer.from(body);
+    await mkdir(join(this.#dir, 'blobs'), { recursive: true });
+    await writeFile(join(this.#dir, 'blobs', id), bytes);
+    const object = {
+      key: `v1/${key}`,
+      size: bytes.length,
+      etag: createHash('md5').update(bytes).digest('hex'),
+      version: randomBytes(16).toString('hex'),
+      modified: Date.now(),
+      headers: {},
+      metadata: [],
+      blobs: [[id, bytes.length]],
+    };
+    await mkdir(join(this.#dir, 'objects'), { recursive: true });
+    await writeFile(join(this.#dir, 'objects', md5(`v1/${key}`)), JSON.stringify(object));
+  }
+
+  async delete(key) {
+    const object = await this.#meta(`v1/${key}`);
+    if (object === null) return;
+    await rm(join(this.#dir, 'objects', md5(`v1/${key}`)));
+    for (const [id] of object.blobs) await rm(join(this.#dir, 'blobs', id));
+  }
+
+  // The nodes' lease records, as the fake S3's `nodes()` answers them.
+  async nodes() {
+    return (await this.list('nodes/'))
+      .filter((key) => key.endsWith('.json'))
+      .map((key) => key.slice('nodes/'.length, -'.json'.length));
+  }
+
+  // The key of the node that leads the Counter with this ID, or null when no
+  // leader record exists.
+  async leader(id) {
+    const record = await this.get(`${objectPrefix(id)}/leader.json`);
+    return record === null ? null : JSON.parse(record).node;
+  }
+
+  // Every object the store holds, as its JSON describes it.
+  async #objects() {
+    let files;
+    try {
+      files = await readdir(join(this.#dir, 'objects'));
+    } catch {
+      return [];
+    }
+    return Promise.all(
+      files.map(async (file) =>
+        JSON.parse(await readFile(join(this.#dir, 'objects', file), 'utf8'))
+      )
+    );
+  }
+
+  // The object at `key`, as the store's JSON describes it.
+  async #meta(key) {
+    try {
+      const json = await readFile(join(this.#dir, 'objects', md5(key)), 'utf8');
+      return JSON.parse(json);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function md5(text) {
+  return createHash('md5').update(text).digest('hex');
+}
+
 // Starts a fake S3 and `numNodes` workerd instances and runs `fn` with:
 //   nodes      the ClusterNode instances, in start order
 //   bucket     the FakeS3
@@ -740,12 +865,16 @@ async function withCluster(
     disk = 'local',
     before = async () => {},
     dialect = 's3',
+    bucketType = 's3',
   } = {}
 ) {
   // Each test run gets its own bucket and disks, so state doesn't leak
   // between tests.
   const root = await mkdtemp(join(tmpdir(), 'workerd-cluster-'));
-  const bucket = await FakeS3.fresh(dialect);
+  const bucket =
+    bucketType === 'file'
+      ? await FileBucket.fresh(root)
+      : await FakeS3.fresh(dialect);
   const nodes = [];
   const nodeKeys = new Map();
   try {
@@ -763,7 +892,10 @@ async function withCluster(
           s3Port: bucket.port,
           nodeId: `node${i}`,
           extraArgs: await extraArgs(i),
-          env: await nodeEnv(i, root, bucket),
+          env: {
+            ...(bucketType === 'file' ? bucket.env : {}),
+            ...(await nodeEnv(i, root, bucket)),
+          },
         })
       );
     }
@@ -4235,6 +4367,157 @@ test('cluster: a gs:// bucket holds the cluster, with tokens from the metadata s
       ...GCS,
       before: (bucket) => bucket.gcs({ expiresIn: 8 }),
       nodeEnv: (_i, _root, bucket) => bucket.gcsEnv,
+    }
+  );
+});
+
+// A cluster whose state is a directory on this machine's disks: the local store, shared by the
+// nodes of the test. `file` is the config without an s3:// bucket's settings, which a file://
+// bucket refuses.
+const FILE = {
+  configName: 'file',
+  bucketType: 'file',
+};
+
+test('cluster: a file:// bucket holds the cluster, its state in a directory', async () => {
+  await withCluster(
+    2,
+    async ({ nodes, bucket, nodeKeys }) => {
+      const first = await fetchJson(nodes[0].httpPort, '/increment?name=file');
+      assert.strictEqual(first.status, 200, JSON.stringify(first.body));
+      assert.strictEqual(first.body.count, 1);
+      const leader = first.body.nodeId;
+      const record = await bucket.get(
+        `${objectPrefix(first.body.id)}/leader.json`
+      );
+      assert.strictEqual(JSON.parse(record).node, nodeKeys.get(leader));
+      const other = nodes.find((n) => n.nodeId !== leader);
+      const second = await fetchJson(other.httpPort, '/increment?name=file');
+      assert.strictEqual(second.status, 200, JSON.stringify(second.body));
+      assert.strictEqual(second.body.count, 2);
+      assert.strictEqual(second.body.nodeId, leader, 'forwarded to the leader');
+
+      // Another writer rewrites a node's lease record as it was: the node's
+      // next renewal fails its version precondition, rereads the record,
+      // finds its own, and renews over it.
+      const key = `nodes/${nodeKeys.get(other.nodeId)}.json`;
+      const text = await bucket.get(key);
+      await bucket.put(key, text);
+      const lease = JSON.parse(text);
+      await until(
+        async () =>
+          JSON.parse(await bucket.get(key)).expires_ms > lease.expires_ms,
+        15_000,
+        `${other.nodeId} did not renew over its rewritten lease record`
+      );
+      const third = await fetchJson(other.httpPort, '/increment?name=file');
+      assert.strictEqual(third.status, 200, JSON.stringify(third.body));
+      assert.strictEqual(third.body.count, 3);
+
+      // KV keeps a large value in the bucket, as an object of its own.
+      const kv = (node, op, params) =>
+        fetchJson(node.httpPort, `/kv/${op}?${new URLSearchParams(params)}`, {
+          timeoutMs: 10_000,
+        });
+      const put = await kv(nodes[0], 'put', { key: 'big', size: '100000' });
+      assert.strictEqual(put.status, 200, JSON.stringify(put.body));
+      assert.strictEqual((await bucket.list('services/kv/')).length, 1);
+      const big = await kv(nodes[1], 'get', { key: 'big' });
+      assert.strictEqual(big.status, 200, JSON.stringify(big.body));
+      assert.strictEqual(big.body.value.length, 100000);
+    },
+    FILE
+  );
+});
+
+// How long a cluster of one node takes, over `options`' bucket, through the paths that reach the
+// bucket: a Durable Object's steady state (a write per request) and its first activation (a
+// leader record claimed). Reported, not asserted: the numbers size a file:// bucket for the
+// deployments that ask (`K1` in T72c.md).
+async function measure(options) {
+  const samples = { steady: [], read: [], activation: [] };
+  const time = async (list, fn) => {
+    const start = process.hrtime.bigint();
+    await fn();
+    list.push(Number(process.hrtime.bigint() - start) / 1e6);
+  };
+  await withCluster(
+    1,
+    async ({ nodes }) => {
+      const node = nodes[0];
+      const increment = (name) =>
+        fetchJson(node.httpPort, `/increment?name=${name}`).then(({ status, body }) => {
+          assert.strictEqual(status, 200, JSON.stringify(body));
+        });
+      // A first request before the measurements instantiates the Worker.
+      await increment('warm');
+      for (let i = 0; i < 20; i++) await increment('warm');
+      for (let i = 0; i < 200; i++) await time(samples.steady, () => increment('steady'));
+      const read = () =>
+        fetchJson(node.httpPort, '/get?name=steady').then(({ status, body }) => {
+          assert.strictEqual(status, 200, JSON.stringify(body));
+        });
+      for (let i = 0; i < 200; i++) await time(samples.read, () => read());
+      for (let i = 0; i < 50; i++) await time(samples.activation, () => increment(`act${i}`));
+    },
+    options
+  );
+  const summary = (list) => {
+    const sorted = [...list].sort((a, b) => a - b);
+    const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+    const mean = list.reduce((a, b) => a + b, 0) / list.length;
+    return `${mean.toFixed(2)} ms mean, p50 ${at(0.5).toFixed(2)}, p99 ${at(0.99).toFixed(2)}`;
+  };
+  return {
+    steady: summary(samples.steady),
+    read: summary(samples.read),
+    activation: summary(samples.activation),
+  };
+}
+
+test('cluster: a file:// bucket, timed against the fake S3', async () => {
+  const s3 = await measure({});
+  const file = await measure(FILE);
+  console.log(
+    [
+      'bucket latency, one node:',
+      `  fake S3: write ${s3.steady}; read ${s3.read}; activation ${s3.activation}`,
+      `  file://: write ${file.steady}; read ${file.read}; activation ${file.activation}`,
+    ].join('\n')
+  );
+});
+
+test('cluster: a file:// bucket serves the deployment in it', async () => {
+  const deployment = await compileConfig(env.DEPLOYMENT_CONFIG, 'deployment');
+  await withCluster(
+    2,
+    async ({ nodes, bucket, nodeKeys }) => {
+      const counts = [];
+      let id;
+      for (let i = 0; i < 4; i++) {
+        const node = nodes[i % nodes.length];
+        const { status, body } = await fetchJson(
+          node.httpPort,
+          '/increment?name=deployed'
+        );
+        assert.strictEqual(status, 200, JSON.stringify(body));
+        counts.push(body.count);
+        id = body.id;
+      }
+      assert.deepStrictEqual(counts, [1, 2, 3, 4]);
+      const record = await bucket.get(
+        `${objectPrefix(id, 'deployed-counter-namespace')}/leader.json`
+      );
+      assert.notStrictEqual(record, null);
+      assert([...nodeKeys.values()].includes(JSON.parse(record).node));
+    },
+    {
+      ...DEPLOYMENT_NODE,
+      ...FILE,
+      config: env.FILE_NODE_CONFIG,
+      // The node config's own constant, not cluster-test.wd-test's.
+      configName: 'config',
+      before: (bucket) => deploy(bucket, { app: deployment }),
     }
   );
 });

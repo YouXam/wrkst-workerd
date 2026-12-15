@@ -218,8 +218,8 @@ fn bad_values_are_usage_errors() {
         &["serve"],
         &["test", "c.capnp", "a", "b"],
         &["unknown"],
-        // A deploy needs the cluster's bucket, as s3://<bucket>[/<prefix>] or
-        // gs://<bucket>[/<prefix>].
+        // A deploy needs the cluster's bucket, as s3://<bucket>[/<prefix>],
+        // gs://<bucket>[/<prefix>] or file:///<absolute directory>.
         &["deploy"],
         &["deploy", "--bucket=az://cluster"],
         &["deploy", "--bucket=s3://"],
@@ -227,6 +227,14 @@ fn bad_values_are_usage_errors() {
         &["deploy", "--bucket=gs://"],
         &["deploy", "--bucket=gs:///prefix"],
         &["deploy", "--bucket=cluster"],
+        &["deploy", "--bucket=file://"],
+        &["deploy", "--bucket=file://relative/dir"],
+        &["deploy", "--bucket=file:///dir with space"],
+        &[
+            "deploy",
+            "--bucket=file:///dir",
+            "--endpoint=s3.example.com",
+        ],
         &[
             "deploy",
             "--bucket=s3://cluster",
@@ -330,7 +338,7 @@ fn deploy_invocation() {
 }
 
 #[test]
-fn a_gs_bucket_refuses_s3_flags() {
+fn a_gs_or_file_bucket_refuses_s3_flags() {
     let options = |args: &[&str]| {
         let Command::Deploy { deploy, .. } = parse(args).command else {
             panic!("expected deploy")
@@ -341,16 +349,19 @@ fn a_gs_bucket_refuses_s3_flags() {
         options(&["deploy", "--bucket=gs://cluster"]),
         Ok(Vec::new())
     );
-    for (flag, name) in [
-        ("--endpoint=http://127.0.0.1:9000", "--endpoint"),
-        ("--region=auto", "--region"),
-    ] {
-        assert_eq!(
-            options(&["deploy", "--bucket=gs://cluster/prefix", flag]),
-            Err(format!(
-                "{name} is for an s3:// bucket. Remove it for the gs:// bucket."
-            ))
-        );
+    assert_eq!(options(&["deploy", "--bucket=file:///dir"]), Ok(Vec::new()));
+    for (bucket, scheme) in [("gs://cluster/prefix", "gs://"), ("file:///dir", "file://")] {
+        for (flag, name) in [
+            ("--endpoint=http://127.0.0.1:9000", "--endpoint"),
+            ("--region=auto", "--region"),
+        ] {
+            assert_eq!(
+                options(&["deploy", &format!("--bucket={bucket}"), flag]),
+                Err(format!(
+                    "{name} is for an s3:// bucket. Remove it for the {scheme} bucket."
+                ))
+            );
+        }
     }
 }
 
