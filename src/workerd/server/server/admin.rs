@@ -452,7 +452,10 @@ impl Server {
         // process stops. The drains that ended in the meantime go.
         let mut drains = self.removal_drains.borrow_mut();
         drains.retain(|drain| !drain.done.get());
-        drains.push(RemovalDrain { handle: drain, done });
+        drains.push(RemovalDrain {
+            handle: drain,
+            done,
+        });
     }
 }
 
@@ -563,17 +566,19 @@ pub struct ScheduledDispatchTask {
     deadline_ms: u32,
 }
 
-/// One `dispatchScheduled` answer: what became of the request, and the completion of the event it
-/// accepted.
+/// One `dispatchScheduled` answer.
+///
+/// It says what became of the request, and holds the completion of the event it accepted.
 pub struct ScheduledDispatch {
     status: u8,
     message: String,
     completion: RefCell<Option<ScheduledCompletion>>,
 }
 
-/// The capability `ScheduledCompletion.wait()` serves: the event's settlement, which the event
-/// itself runs towards whether or not anyone waits. Cloning it gives another wait; the event runs
-/// once however many do.
+/// The capability `ScheduledCompletion.wait()` serves: the event's settlement.
+///
+/// The event runs towards it whether or not anyone waits; cloning it gives another wait, and the
+/// event runs once however many do.
 #[derive(Clone)]
 pub struct ScheduledCompletion {
     settled: SettledFuture,
@@ -643,7 +648,7 @@ pub async fn scheduled_dispatch_task_run(
         cron,
         deadline_ms,
     } = *task;
-    server.dispatch_scheduled(service_name, scheduled_time_ms, cron, deadline_ms)
+    server.dispatch_scheduled(&service_name, scheduled_time_ms, cron, deadline_ms)
 }
 
 /// Another handle on the completion `scheduled_completion_wait` waits on: the event runs once,
@@ -666,14 +671,14 @@ impl Server {
     /// whether or not the RPC — or its completion — is kept.
     fn dispatch_scheduled(
         self: &Rc<Self>,
-        service_name: String,
+        service_name: &str,
         scheduled_time_ms: i64,
         cron: String,
         deadline_ms: u32,
     ) -> Result<Box<ScheduledDispatch>> {
         // The parameters are the channel's own: `WorkerdAdminImpl::dispatchScheduled` checked
         // them, as it checks an `addWorker`'s.
-        let Some(Service::Worker(worker)) = self.graph().get(&service_name) else {
+        let Some(Service::Worker(worker)) = self.graph().get(service_name) else {
             return Ok(Box::new(ScheduledDispatch::not_found()));
         };
         if !worker.has_handler(None, "scheduled") {
@@ -690,9 +695,7 @@ impl Server {
             let run = async move {
                 let result = ffi::worker_run_scheduled(interface, scheduled_time_ms, cron)
                     .await
-                    .map_err(|error| {
-                        kj::failed!("the scheduled event could not run: {error}")
-                    })?;
+                    .map_err(|error| kj::failed!("the scheduled event could not run: {error}"))?;
                 Ok(ffi::ScheduledSettlement {
                     outcome: result.outcome,
                     retry: result.retry,

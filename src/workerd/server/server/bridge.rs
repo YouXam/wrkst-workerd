@@ -26,9 +26,9 @@ pub use crate::admin::ScheduledDispatchTask;
 pub use crate::admin::add_worker_task_new;
 pub use crate::admin::add_worker_task_run;
 pub use crate::admin::remove_worker_task_new;
+pub use crate::admin::remove_worker_task_run;
 pub use crate::admin::scheduled_completion_clone;
 pub use crate::admin::scheduled_completion_wait;
-pub use crate::admin::remove_worker_task_run;
 pub use crate::admin::scheduled_dispatch_task_new;
 pub use crate::admin::scheduled_dispatch_task_run;
 pub use crate::channels::ActorClassChannel;
@@ -1161,8 +1161,9 @@ pub mod ffi {
         fn scheduled_dispatch_status(self: &ScheduledDispatch) -> u8;
         fn scheduled_dispatch_message(self: &ScheduledDispatch) -> String;
         /// Another handle on the event's completion, which runs once however many wait.
-        fn scheduled_dispatch_completion(self: &ScheduledDispatch)
-        -> Result<Box<ScheduledCompletion>>;
+        fn scheduled_dispatch_completion(
+            self: &ScheduledDispatch,
+        ) -> Result<Box<ScheduledCompletion>>;
 
         /// The capability `ScheduledCompletion.wait()` serves; each `wait()` clones the handle
         /// it holds first.
