@@ -57,11 +57,16 @@ interface WorkerdAdmin {
   # a configured service. `digest` identifies the configuration: adding the same digest again
   # answers `alreadyLoaded`, a different one `restartRequired`.
   #
-  # A Worker whose configuration only a restart could serve is refused: `inherit`, Durable Object
-  # topology, containers, workerLoader and access bindings, the inspector, and the module,
-  # binding, wrapped-depth and size limits (see `DynamicWorkerPolicy`). A `workflowsEngine` is
-  # not refused here and does not work: dynamic Workers do not get the engine, as in the server
-  # this replaces, and binding one fails at run time.
+  # A Worker whose configuration only a restart could serve is refused: `inherit`, containers
+  # (the Worker's `containerEngine` and a namespace's `container` options), a
+  # `durableObjectUniqueKeyModifier`, a `workflowsEngine`, workerLoader and access bindings, the
+  # inspector, and the module, binding, wrapped-depth and size limits (see
+  # `DynamicWorkerPolicy`).
+  #
+  # Durable Object topology is the Worker's own: a namespace's storage is the disk service its
+  # `durableObjectStorage` names, which must be a writable disk of this instance, and in cluster
+  # mode the namespaces join the cluster before their storage opens, as a config's do. Their
+  # unique keys must not be those of a namespace this instance already runs.
   addWorker @1 (serviceName :Text, digest :Data, worker :Workerd.Worker)
       -> (result :AddWorkerResult);
 

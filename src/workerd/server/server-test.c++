@@ -1408,6 +1408,65 @@ KJ_TEST("Server: admin RPC atomically adds routable workers with complete bindin
   expectRoute(test, "main", "text:json:7:wrapped:static:prior:function");
 }
 
+KJ_TEST("Server: a Worker the admin channel adds has its Durable Objects") {
+  TestServer test(R"((
+    services = [
+      ( name = "local", disk = ( path = ".", writable = true ) ),
+      ( name = "ingress", workerRouter = (header = "X-Worker-Route", servicePrefix = "dynamic/") )
+    ],
+    sockets = [(name = "main", address = "test-addr", service = "ingress")]
+  ))"_kj);
+  test.server.allowExperimental();
+  TestAdminClient admin(test);
+  test.start();
+
+  // A Worker with a Durable Object class of its own, and a binding to its namespace.
+  auto init = [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(
+      export class Counter {
+        constructor(state) { this.state = state; }
+        async fetch() {
+          const count = (await this.state.storage.get("count") ?? 0) + 1;
+          await this.state.storage.put("count", count);
+          return new Response(String(count));
+        }
+      }
+      export default {
+        fetch(request, env) {
+          return env.COUNTER.get(env.COUNTER.idFromName("one")).fetch(request);
+        }
+      }
+    )"_kj);
+    auto counter = worker.initDurableObjectNamespaces(1)[0];
+    counter.setClassName("Counter");
+    counter.setUniqueKey("counter");
+    worker.initDurableObjectStorage().setLocalDisk("local");
+    auto binding = worker.initBindings(1)[0];
+    binding.setName("COUNTER");
+    binding.initDurableObjectNamespace().setClassName("Counter");
+  };
+
+  auto added = admin.addWorker("dynamic/counter", "counter-digest"_kjb, init);
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+  expectRoute(test, "counter", "1");
+  expectRoute(test, "counter", "2");
+
+  // Another Worker's namespace cannot share the unique key: it would open the same objects.
+  auto duplicate = admin.addWorker("dynamic/other", "other-digest"_kjb, init);
+  KJ_EXPECT(duplicate.status == admin::AddWorkerResult::ERROR, duplicate.message);
+  KJ_EXPECT(duplicate.message.findFirst('"') != kj::none, duplicate.message);
+  expectRouteUnavailable(test, "other");
+
+  // Removed, the name is free and the router says so; added back, the object is where it was.
+  auto removed = admin.removeWorker("dynamic/counter");
+  KJ_EXPECT(removed.status == admin::RemoveWorkerResult::REMOVED);
+  expectRouteUnavailable(test, "counter");
+  kj::yieldUntilQueueEmpty().wait(test.ws);
+  auto readded = admin.addWorker("dynamic/counter", "counter-digest"_kjb, init);
+  KJ_EXPECT(readded.status == admin::AddWorkerResult::ADDED, readded.message);
+  expectRoute(test, "counter", "3");
+}
+
 KJ_TEST("Server: dynamically added module sources outlive the admin request") {
   TestServer test(R"((
     services = [
@@ -1556,15 +1615,17 @@ KJ_TEST("Server: admin RPC reports idempotent and restart-required additions") {
   auto collision = admin.addWorker("static", "static"_kjb, [](config::Worker::Builder) {});
   KJ_EXPECT(collision.status == admin::AddWorkerResult::RESTART_REQUIRED);
 
-  auto durable =
-      admin.addWorker("dynamic/durable", "durable"_kjb, [](config::Worker::Builder worker) {
+  auto containers =
+      admin.addWorker("dynamic/containers", "containers"_kjb, [](config::Worker::Builder worker) {
     initModuleWorker(worker, "export class Counter {}"_kj);
     auto ns = worker.initDurableObjectNamespaces(1)[0];
     ns.setClassName("Counter");
     ns.setUniqueKey("counter-key");
+    ns.initContainer();
     worker.getDurableObjectStorage().setInMemory();
   });
-  KJ_EXPECT(durable.status == admin::AddWorkerResult::RESTART_REQUIRED);
+  KJ_EXPECT(containers.status == admin::AddWorkerResult::RESTART_REQUIRED, containers.message);
+  KJ_EXPECT(containers.message.contains("containers"), containers.message);
 
   auto loader = admin.addWorker("dynamic/loader", "loader"_kjb, [](config::Worker::Builder worker) {
     initModuleWorker(worker, "export default {}"_kj);
@@ -2300,9 +2361,12 @@ KJ_TEST("Server: admin addWorker refuses what only a restart could serve") {
 
   auto actors = admin.addWorker("dynamic/actors", "three"_kjb, [](config::Worker::Builder worker) {
     initModuleWorker(worker, "export default { fetch() { return new Response('actors'); } }"_kj);
-    worker.initDurableObjectNamespaces(1)[0].setClassName("Actor");
+    auto ns = worker.initDurableObjectNamespaces(1)[0];
+    ns.setClassName("Actor");
+    ns.initContainer();
   });
   KJ_EXPECT(actors.status == admin::AddWorkerResult::RESTART_REQUIRED, actors.message);
+  KJ_EXPECT(actors.message.contains("containers"), actors.message);
 
   // None of them is served, so the name is free and the count unchanged.
   KJ_EXPECT(admin.stats() == 0);

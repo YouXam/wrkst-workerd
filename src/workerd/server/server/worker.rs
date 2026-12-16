@@ -177,12 +177,14 @@ impl WorkerService {
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
+        let empty = ActorConfigMap::new();
         Self::from_config(
             factory,
             name,
             conf,
             CompileSource::Configured(service_index),
             actor_configs,
+            actor_configs.get(name).unwrap_or(&empty),
             inbound_listeners,
             report,
         )
@@ -192,13 +194,15 @@ impl WorkerService {
     /// A worker the admin channel added (`addWorker`): its config message is `words`, the words
     /// of a `config::Worker`, which must outlive the compile. It has no configured index and no
     /// inbound listeners of its own; the errors it compiles with are `report`'s, so that the
-    /// caller can hand them back instead of failing the server.
+    /// caller can hand them back instead of failing the server. `local_actor_configs` are the
+    /// namespaces its own config declares (`collect_dynamic_actor_configs`).
     pub async fn new_from_flat(
         factory: Rc<Factory>,
         name: &str,
         conf: worker::Reader<'_>,
         words: &[u64],
         actor_configs: &ActorConfigs,
+        local_actor_configs: &ActorConfigMap,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
         Self::from_config(
@@ -207,6 +211,7 @@ impl WorkerService {
             conf,
             CompileSource::Flat(words),
             actor_configs,
+            local_actor_configs,
             Vec::new(),
             report,
         )
@@ -219,12 +224,11 @@ impl WorkerService {
         conf: worker::Reader<'_>,
         source: CompileSource<'_>,
         actor_configs: &ActorConfigs,
+        local_actor_configs: &ActorConfigMap,
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
         let experimental = factory.experimental();
-        let empty = ActorConfigMap::new();
-        let local_actor_configs = actor_configs.get(name).unwrap_or(&empty);
 
         let mut bindings =
             compile_bindings(name, conf, actor_configs, local_actor_configs, experimental)

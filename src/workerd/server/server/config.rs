@@ -673,8 +673,9 @@ pub struct Server {
     pub(crate) dispatches_in_flight: Cell<usize>,
     /// The exit drain, waiting for `dispatches_in_flight` to reach zero.
     pub(crate) dispatches_settled: RefCell<Option<oneshot::Sender<()>>>,
-    /// Durable namespaces by `uniqueKey`, for actor tokens.
-    namespaces_by_unique_key: HashMap<String, Rc<ActorNamespace>>,
+    /// Durable namespaces by `uniqueKey`, for actor tokens. A Worker the admin channel adds
+    /// registers its own, and one it removes forgets them.
+    namespaces_by_unique_key: RefCell<HashMap<String, Rc<ActorNamespace>>>,
     worker_loaders: RefCell<WorkerLoaders>,
     /// This instance's cluster, in cluster mode.
     cluster: Option<Rc<ClusterNode>>,
@@ -766,6 +767,43 @@ impl Server {
     #[must_use]
     pub(crate) fn admin(&self) -> &AdminState {
         &self.admin
+    }
+
+    /// Whether a namespace with `unique_key` is one this instance runs: a config's, or an added
+    /// Worker's.
+    pub(crate) fn has_unique_key(&self, unique_key: &str) -> bool {
+        self.namespaces_by_unique_key
+            .borrow()
+            .contains_key(unique_key)
+    }
+
+    /// Registers `worker`'s durable namespaces by `uniqueKey`: a persisted actor stub
+    /// (`resolve_actor`) and a peer's messages about their objects look them up there.
+    pub(crate) fn register_namespaces(&self, worker: &WorkerService) {
+        let mut registry = self.namespaces_by_unique_key.borrow_mut();
+        for (_, namespace) in worker.namespaces() {
+            let key = namespace.unique_key().map(str::to_owned);
+            if let Some(key) = key {
+                registry.insert(key, namespace);
+            }
+        }
+    }
+
+    /// Forgets the namespaces of `worker`, which the admin channel removes: another Worker may
+    /// take their unique keys, and their names.
+    pub(crate) fn forget_namespaces(&self, worker: &WorkerService) {
+        let namespaces = worker.namespaces();
+        self.namespaces_by_unique_key.borrow_mut().retain(|_, registered| {
+            !namespaces
+                .iter()
+                .any(|(_, namespace)| Rc::ptr_eq(namespace, registered))
+        });
+    }
+
+    /// Whether `name` is a disk service this instance can write to: where an added Worker's
+    /// Durable Objects keep their storage, as a config's do.
+    pub(crate) fn disk_is_writable(&self, name: &str) -> bool {
+        matches!(self.services.get(name), Some(Service::Disk(disk)) if disk.writable_path().is_some())
     }
 
     /// Registers `worker` among the run's workers, which the drain waits for.
@@ -1014,6 +1052,34 @@ fn collect_service_actor_configs(
         experimental,
         durable_namespace_keys,
         Some(workflow_namespace_keys),
+        report,
+        &mut configs,
+    )?;
+    Ok(configs)
+}
+
+/// The namespaces of the Worker the admin channel adds as `name` (`addWorker`): the ones its
+/// config declares, as [`collect_service_actor_configs`] reads them for the config's services.
+pub fn collect_dynamic_actor_configs(
+    name: &str,
+    worker_conf: worker::Reader<'_>,
+    experimental: bool,
+    report: &Reporter,
+) -> capnp::Result<ActorConfigMap> {
+    let mut configs = ActorConfigMap::new();
+    collect_worker_actor_configs(
+        name,
+        // Only a namespace's `container` records the service's index, and the admin channel
+        // refuses a Worker that has one.
+        0,
+        worker_conf,
+        experimental,
+        // No Workflows: their namespaces are the start-up pass's, over the config's services,
+        // which an added Worker never gets. The admin channel refuses a `workflowsEngine` for
+        // that reason, so neither the keys their namespaces take nor the check against the
+        // durable ones has anything to say here.
+        &HashSet::new(),
+        None,
         report,
         &mut configs,
     )?;
@@ -1820,7 +1886,7 @@ impl Server {
             removal_drains: RefCell::default(),
             dispatches_in_flight: Cell::default(),
             dispatches_settled: RefCell::default(),
-            namespaces_by_unique_key,
+            namespaces_by_unique_key: RefCell::new(namespaces_by_unique_key),
             worker_loaders: RefCell::new(WorkerLoaders::default()),
             cluster,
             factory,
@@ -2269,7 +2335,9 @@ impl ServerHandle {
         let server = self.server()?;
         let namespace = server
             .namespaces_by_unique_key
+            .borrow()
             .get(unique_key)
+            .cloned()
             .ok_or_else(|| {
                 kj::failed!(
                     "couldn't deserialize actor stub pointing at unknown namespace; namespaceKey = \

@@ -25,6 +25,7 @@ use workerd_capnp::worker;
 
 use crate::Result;
 use crate::actor;
+use crate::bindings::ActorConfig;
 use crate::bridge::ffi;
 use crate::bridge::ffi::AddWorkerOutcome;
 use crate::bridge::ffi::RemoveWorkerOutcome;
@@ -33,6 +34,7 @@ use crate::config::RemovalDrain;
 use crate::config::Reporter;
 use crate::config::Server;
 use crate::config::Service;
+use crate::config::collect_dynamic_actor_configs;
 use crate::config::read_words;
 use crate::worker::WorkerService;
 
@@ -287,12 +289,46 @@ impl Server {
 
         let errors = Rc::new(CollectedErrors::default());
         let report = errors.reporter(self);
+
+        // What the Worker configures for its Durable Objects is the Worker's own: its storage
+        // must be a disk this instance can write to, or the classes would hold their objects in
+        // memory, and under a unique key no other namespace of this instance may have.
+        let configs = match collect_dynamic_actor_configs(
+            &service_name,
+            conf,
+            self.factory().experimental(),
+            &report,
+        ) {
+            Ok(configs) => configs,
+            Err(error) => return Ok(AddWorkerOutcome::error(error.to_string())),
+        };
+        for config in configs.values() {
+            let ActorConfig::Durable { unique_key, .. } = config else {
+                continue;
+            };
+            if self.has_unique_key(unique_key) {
+                return Ok(AddWorkerOutcome::error(format!(
+                    "A Durable Object namespace with the uniqueKey \"{unique_key}\" is already \
+                     loaded."
+                )));
+            }
+        }
+        if let Some(disk) = durable_object_disk(conf)
+            && !self.disk_is_writable(&disk)
+        {
+            return Ok(AddWorkerOutcome::error(format!(
+                "The Worker's durableObjectStorage names the disk service \"{disk}\", but that \
+                 service is not a writable disk of this instance."
+            )));
+        }
+
         let worker = match WorkerService::new_from_flat(
             Rc::clone(self.factory()),
             &service_name,
             conf,
             &words,
             self.actor_configs(),
+            &configs,
             &report,
         )
         .await
@@ -313,6 +349,13 @@ impl Server {
             worker.unlink();
             Ok(AddWorkerOutcome::error(message))
         };
+        // A clustered Worker's namespaces join the cluster before their storage opens: outside
+        // it they would run a copy of every object here, beside its peers' copies.
+        if let Some(node) = self.cluster() {
+            for (_, namespace) in worker.namespaces() {
+                namespace.set_cluster(Rc::clone(node));
+            }
+        }
         if let Err(error) = self.link_worker(&service_name, &worker, &report) {
             return unlink(error.description());
         }
@@ -320,6 +363,7 @@ impl Server {
             return unlink(&message);
         }
 
+        self.register_namespaces(&worker);
         self.admin().record_added(service_name, digest);
         Ok(AddWorkerOutcome::added())
     }
@@ -389,6 +433,7 @@ impl Server {
             ));
         };
         self.admin().forget(&service_name);
+        self.forget_namespaces(worker);
         worker.begin_removal();
         self.drain_removed_worker(Rc::clone(worker));
         Ok(RemoveWorkerOutcome::removed())
@@ -456,6 +501,16 @@ impl Server {
             handle: drain,
             done,
         });
+    }
+}
+
+/// The disk service the Worker config names for its Durable Objects' storage, if any.
+fn durable_object_disk(conf: worker::Reader<'_>) -> Option<String> {
+    match conf.get_durable_object_storage().which() {
+        Ok(worker::durable_object_storage::Which::LocalDisk(disk)) => {
+            disk.ok()?.to_string().ok()
+        }
+        _ => None,
     }
 }
 

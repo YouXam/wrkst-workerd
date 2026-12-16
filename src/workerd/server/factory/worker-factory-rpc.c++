@@ -237,9 +237,21 @@ class DynamicWorkerPolicy final {
 
   // The reason `worker` requires a restart, if it does.
   kj::Maybe<kj::StringPtr> getRestartReason(config::Worker::Reader worker) {
-    if (worker.getDurableObjectNamespaces().size() > 0 ||
-        !worker.getDurableObjectStorage().isNone() || worker.hasDurableObjectUniqueKeyModifier()) {
-      return "Workers with Durable Object topology require a restart."_kj;
+    // Durable Object topology is the Worker's own: its namespaces are built when it is added,
+    // and in cluster mode joined to the cluster before their storage opens (server/admin.rs).
+    // What needs the process's setup is refused still: containers, by the engine below and by
+    // the namespace's own options here, and a Workflows engine, whose namespaces the start-up
+    // pass over the config's services creates.
+    for (auto ns: worker.getDurableObjectNamespaces()) {
+      if (ns.hasContainer()) {
+        return "Workers with Durable Object containers require a restart."_kj;
+      }
+    }
+    if (worker.hasWorkflowsEngine()) {
+      return "Workers with a Workflows engine require a restart."_kj;
+    }
+    if (worker.hasDurableObjectUniqueKeyModifier()) {
+      return "Workers with a durableObjectUniqueKeyModifier require a restart."_kj;
     }
     if (!worker.getContainerEngine().isNone()) {
       return "Workers with a container engine require a restart."_kj;
