@@ -96,6 +96,7 @@ struct FacetStartInfo;
 struct HttpAnswer;
 struct WorkerStartupTiming;
 struct ActorStorageSpec;
+struct LegacyAlarm;
 struct HeaderEdit;
 struct UdpDatagram;
 
@@ -383,6 +384,21 @@ kj::Maybe<uint32_t> actor_storage_facet_id(const ActorStorage& storage,
     kj::Maybe<uint32_t> parentFacetId,
     ::rust::Str name);
 void actor_storage_clear(const ActorStorage& storage, ::rust::Str rootKey);
+
+// =======================================================================================
+// A namespace directory from before cluster mode (`durableObjectStorage.localDisk`), as
+// `import-durable-objects` reads it: one database, or the store's `metadata.sqlite`, in the
+// directory (server/cluster/import.rs).
+
+// Folds the WAL of `directory`/`name`, a database, into it, as a cluster lane holds whole
+// databases. Throws if another process has it open with commits in its WAL: an instance from
+// before cluster mode is still serving.
+void legacy_database_settle(::rust::Str directory, ::rust::Str name);
+
+// The alarms `directory`/`name`, the store's `metadata.sqlite`, holds (`_cf_ALARM`), by actor
+// key: the time each runs, in milliseconds since the epoch, and the actor's name, empty for
+// none. Empty for a store that never scheduled one.
+::rust::Vec<LegacyAlarm> legacy_database_alarms(::rust::Str directory, ::rust::Str name);
 
 kj::Promise<void> factory_shutdown_containers(const WorkerFactory& factory);
 kj::Promise<void> factory_stop_container(

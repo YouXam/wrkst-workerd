@@ -13145,5 +13145,43 @@ KJ_TEST("Server: a service that fails to start does not leak the services before
       "TODO(beta): parameters", test.server.run(v8System, *test.config).wait(test.ws));
 }
 
+KJ_TEST("Server: a namespace from before cluster mode reads its alarms, and settles") {
+  TempDir dir;
+  auto rstr = [](const kj::String& s) { return ::rust::Str(s.begin(), s.size()); };
+  auto& directory = *dir.operator->();
+  {
+    SqliteDatabase::Vfs vfs(directory);
+    SqliteDatabase db(vfs, kj::Path({"metadata.sqlite"}),
+        kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    // As `AlarmScheduler` makes it (`alarm-scheduler.c++`), its times nanoseconds.
+    db.run("PRAGMA journal_mode=WAL;");
+    db.run("CREATE TABLE _cf_ALARM (actor_id TEXT PRIMARY KEY, scheduled_time INTEGER, "
+           "actor_name TEXT) WITHOUT ROWID;");
+    db.run("INSERT INTO _cf_ALARM VALUES ('abc', 1500000, 'one');");
+    db.run("INSERT INTO _cf_ALARM VALUES ('def', 2000000, NULL);");
+  }
+
+  auto alarms = legacy_database_alarms(rstr(dir.path), "metadata.sqlite");
+  KJ_ASSERT(alarms.size() == 2);
+  KJ_EXPECT(std::string(alarms[0].actor) == "abc");
+  // Milliseconds, as the cluster's index names times.
+  KJ_EXPECT(alarms[0].at_ms == 1);
+  KJ_EXPECT(std::string(alarms[0].name) == "one");
+  KJ_EXPECT(std::string(alarms[1].actor) == "def");
+  KJ_EXPECT(alarms[1].at_ms == 2);
+  KJ_EXPECT(std::string(alarms[1].name) == "");
+
+  // A store that never scheduled an alarm has no table, and so none.
+  {
+    SqliteDatabase::Vfs vfs(directory);
+    SqliteDatabase db(vfs, kj::Path({"empty.sqlite"}),
+        kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    db.run("PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY);");
+  }
+  KJ_EXPECT(legacy_database_alarms(rstr(dir.path), "empty.sqlite").size() == 0);
+  // A database no process holds has nothing to fold: the next reader finds it whole.
+  legacy_database_settle(rstr(dir.path), "metadata.sqlite");
+}
+
 }  // namespace
 }  // namespace workerd::server

@@ -133,6 +133,15 @@ pub mod ffi {
         retry: bool,
     }
 
+    /// An alarm a namespace's store from before cluster mode (`metadata.sqlite`) holds: the
+    /// actor's key, when it runs in milliseconds since the epoch, and the actor's name, empty
+    /// for none.
+    struct LegacyAlarm {
+        actor: String,
+        at_ms: u64,
+        name: String,
+    }
+
     /// A scheduled event's settlement, as `ScheduledCompletion.wait()` reports it.
     #[derive(Clone)]
     struct ScheduledSettlement {
@@ -723,6 +732,13 @@ pub mod ffi {
         ) -> Result<KjMaybe<u32>>;
         /// Removes the root actor `root_key`'s databases, its facets', and their index.
         fn actor_storage_clear(storage: &ActorStorage, root_key: &str) -> Result<()>;
+        /// Folds the WAL of `directory`/`name`, a database in a namespace directory from before
+        /// cluster mode, into it, as a cluster lane holds whole databases. Fails if another
+        /// process has it open with commits in its WAL.
+        fn legacy_database_settle(directory: &str, name: &str) -> Result<()>;
+        /// The alarms `directory`/`name`, a store's `metadata.sqlite`, holds (`_cf_ALARM`), by
+        /// actor key: when each runs, and the actor's name, empty for none.
+        fn legacy_database_alarms(directory: &str, name: &str) -> Result<Vec<LegacyAlarm>>;
 
         /// Shuts down the Docker client of every actor's container and resolves once Docker has
         /// removed the containers. No actor can start a container afterwards.

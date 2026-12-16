@@ -311,6 +311,62 @@ void actor_storage_delete_facet(const ActorStorage& storage,
   }
 }
 
+// =======================================================================================
+// A namespace directory from before cluster mode, as `import-durable-objects` reads it.
+
+namespace {
+
+// `f` over `SqliteDatabase` for `name`, a database in `directory`, a namespace directory from
+// before cluster mode as `--directory-path` gives it (from this process's), with the database's
+// file name for the messages that name it. The disk filesystem lives until `f` answers.
+template <typename Func>
+auto withLegacyDatabase(::rust::Str directory, ::rust::Str name, Func&& f) {
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(
+      fs->getCurrentPath().evalNative(kj::str(directory)), kj::WriteMode::MODIFY);
+  auto file = kj::str(name);
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase db(vfs, kj::Path({file.asPtr()}), kj::WriteMode::MODIFY);
+  return f(db, file);
+}
+
+}  // namespace
+
+void legacy_database_settle(::rust::Str directory, ::rust::Str name) {
+  withLegacyDatabase(directory, name, [](SqliteDatabase& db, kj::StringPtr file) {
+    // Folds the WAL into the database, as cloning a facet in a cluster does. The row answers
+    // busy, log and checkpointed pages: another process (an instance from before cluster mode)
+    // holds commits SQLite could not fold in, and a copy of the file would lose them.
+    auto query = db.run("PRAGMA wal_checkpoint(TRUNCATE);");
+    KJ_REQUIRE(query.isDone() || query.getInt64(0) == 0,
+        "this database is open in another process, and holds commits its WAL did not fold in; "
+        "stop the instance serving it", file);
+  });
+}
+
+::rust::Vec<LegacyAlarm> legacy_database_alarms(::rust::Str directory, ::rust::Str name) {
+  return withLegacyDatabase(directory, name, [](SqliteDatabase& db, kj::StringPtr) {
+    ::rust::Vec<LegacyAlarm> alarms;
+    // A store that never scheduled an alarm has no table.
+    if (db.run("SELECT name FROM sqlite_master WHERE type='table' AND name='_cf_ALARM'")
+            .isDone()) {
+      return alarms;
+    }
+    auto query = db.run("SELECT actor_id, scheduled_time, actor_name FROM _cf_ALARM;");
+    for (; !query.isDone(); query.nextRow()) {
+      // Milliseconds, as the cluster's index names times: rounding down wakes an actor early,
+      // which does nothing, where late is a missed alarm.
+      auto atMs = static_cast<uint64_t>(query.getInt64(1) / 1'000'000);
+      alarms.push_back(LegacyAlarm{
+        toRustString(query.getText(0)),
+        atMs,
+        toRustString(query.getMaybeText(2).orDefault(""_kj)),
+      });
+    }
+    return alarms;
+  });
+}
+
 void actor_storage_clear(const ActorStorage& storage, ::rust::Str rootKey) {
   auto& impl = storage.getImpl();
   auto& dir = *KJ_UNWRAP_OR(impl.directory, return);
