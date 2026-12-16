@@ -54,6 +54,7 @@ mod fake_http;
 pub mod gcs;
 mod google_auth;
 mod http;
+pub mod import;
 mod keeper;
 mod leader;
 mod leadership;
@@ -142,6 +143,11 @@ pub enum Error {
     /// reason.
     #[error("{0}")]
     Deploy(String),
+    /// An import of a namespace from before cluster mode cannot go on: the
+    /// cluster is live, a directory holds what it cannot read, or the bucket
+    /// already holds what it would write (`import.rs`).
+    #[error("{0}")]
+    Import(String),
     /// The store answered a request with an error `status` and S3's error
     /// `code`, for the calls whose refusals their callers tell apart: 416
     /// (`InvalidRange`) to a read of a range past the object's end; 404
@@ -159,6 +165,13 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The file a namespace's directory holds once the cluster owns its objects.
+///
+/// A cluster replaces an object's database with the bucket's copy, so a directory that holds
+/// Durable Objects from before cluster mode is refused without it (`actor.rs`'s
+/// `claim_directory`); an import (`import.rs`) writes it last.
+pub const MARKER: &str = ".cluster";
 
 /// A leadership epoch: each takeover of an object bumps it.
 pub type Epoch = u64;

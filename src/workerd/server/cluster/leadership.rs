@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::Bucket;
+use crate::Epoch;
 use crate::Error;
 use crate::Guard;
 use crate::Registry;
@@ -31,7 +32,7 @@ use crate::registry::NodeRecord;
 /// lands, and both read back the same. Each write changes the record it
 /// guards on, as `put_if_settled` requires.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct LeaderRecord {
+pub struct LeaderRecord {
     /// The leading instance (`NodeRecord::node`); empty for none.
     node: String,
     /// The leader's epoch: its session of the log.
@@ -58,6 +59,17 @@ impl LeaderRecord {
         Led {
             recover: (self.from != self.epoch).then_some(self.from),
             epoch: self.epoch,
+        }
+    }
+
+    /// The record an imported object starts at: no leader, at `session`'s epoch and open at it
+    /// (its state is that session's snapshot), so that the first claim takes it over at the
+    /// epoch after and recovers this one (`import.rs`).
+    pub(crate) fn imported(session: Epoch) -> Self {
+        Self {
+            node: String::new(),
+            epoch: session,
+            from: session,
         }
     }
 }
@@ -132,7 +144,7 @@ fn draining(key: &str) -> Error {
     Error::NotHere(format!("{key}: this node is draining"))
 }
 
-fn leader_key(namespace: &str, actor: &str) -> String {
+pub fn leader_key(namespace: &str, actor: &str) -> String {
     format!("{}/leader.json", crate::object_prefix(namespace, actor))
 }
 
