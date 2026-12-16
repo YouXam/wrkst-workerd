@@ -1007,7 +1007,31 @@ fn collect_service_actor_configs(
     let Ok(service::Which::Worker(worker_conf)) = service_conf.which() else {
         return Ok(configs);
     };
-    let worker_conf = worker_conf?;
+    collect_worker_actor_configs(
+        name,
+        service_index,
+        worker_conf?,
+        experimental,
+        durable_namespace_keys,
+        Some(workflow_namespace_keys),
+        report,
+        &mut configs,
+    )?;
+    Ok(configs)
+}
+
+/// The namespaces of the Worker `name`, whose config is `worker_conf`, which is the service at
+/// `service_index` of the config.
+fn collect_worker_actor_configs(
+    name: &str,
+    service_index: u32,
+    worker_conf: worker::Reader<'_>,
+    experimental: bool,
+    durable_namespace_keys: &HashSet<String>,
+    workflow_namespace_keys: Option<&mut HashSet<String>>,
+    report: &Reporter,
+    configs: &mut ActorConfigMap,
+) -> capnp::Result<()> {
     check_bundled(name, worker_conf, experimental, report)?;
     let mut had_durable = false;
     for (namespace_index, ns) in (0..).zip(worker_conf.get_durable_object_namespaces()?) {
@@ -1058,13 +1082,15 @@ fn collect_service_actor_configs(
         }
     }
 
-    if worker_conf.has_workflows_engine() {
+    if let Some(workflow_namespace_keys) = workflow_namespace_keys
+        && worker_conf.has_workflows_engine()
+    {
         collect_workflow_configs(
             name,
             worker_conf.get_workflows_engine()?,
             durable_namespace_keys,
             workflow_namespace_keys,
-            &mut configs,
+            configs,
             report,
         )?;
     }
@@ -1098,7 +1124,7 @@ fn collect_service_actor_configs(
             "durableObjectUniqueKeyModifier is not implemented yet",
         );
     }
-    Ok(configs)
+    Ok(())
 }
 
 /// The first pass over one worker's `workflowsEngine`: checks it, and for every valid Workflow
