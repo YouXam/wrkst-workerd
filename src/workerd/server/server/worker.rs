@@ -218,6 +218,10 @@ impl WorkerService {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per part of the Worker it is built from"
+    )]
     async fn from_config(
         factory: Rc<Factory>,
         name: &str,

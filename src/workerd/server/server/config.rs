@@ -793,11 +793,13 @@ impl Server {
     /// take their unique keys, and their names.
     pub(crate) fn forget_namespaces(&self, worker: &WorkerService) {
         let namespaces = worker.namespaces();
-        self.namespaces_by_unique_key.borrow_mut().retain(|_, registered| {
-            !namespaces
-                .iter()
-                .any(|(_, namespace)| Rc::ptr_eq(namespace, registered))
-        });
+        self.namespaces_by_unique_key
+            .borrow_mut()
+            .retain(|_, registered| {
+                !namespaces
+                    .iter()
+                    .any(|(_, namespace)| Rc::ptr_eq(namespace, registered))
+            });
     }
 
     /// Whether `name` is a disk service this instance can write to: where an added Worker's
@@ -1088,6 +1090,10 @@ pub fn collect_dynamic_actor_configs(
 
 /// The namespaces of the Worker `name`, whose config is `worker_conf`, which is the service at
 /// `service_index` of the config.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per part of the pass, from the config and its caller"
+)]
 fn collect_worker_actor_configs(
     name: &str,
     service_index: u32,

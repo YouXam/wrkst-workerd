@@ -507,9 +507,7 @@ impl Server {
 /// The disk service the Worker config names for its Durable Objects' storage, if any.
 fn durable_object_disk(conf: worker::Reader<'_>) -> Option<String> {
     match conf.get_durable_object_storage().which() {
-        Ok(worker::durable_object_storage::Which::LocalDisk(disk)) => {
-            disk.ok()?.to_string().ok()
-        }
+        Ok(worker::durable_object_storage::Which::LocalDisk(disk)) => disk.ok()?.to_string().ok(),
         _ => None,
     }
 }
