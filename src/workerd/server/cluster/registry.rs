@@ -41,13 +41,32 @@ pub struct NodeRecord {
     pub write: u64,
 }
 
+/// What ending an unreachable peer's lease found (`Registry::expire_unreachable`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unreachable {
+    /// The peer's lease has ended, now or before: the object may be claimed.
+    Ended,
+    /// The peer's record is live and was renewed recently: it may be ended at
+    /// this time.
+    At(u64),
+}
+
 /// This instance's membership: it publishes its own record and reads its
-/// peers'. A peer whose lease expired is dead; nothing else is.
+/// peers'.
+///
+/// A peer whose lease expired is dead, and a peer this instance sees is gone
+/// may have its lease ended early (`expire_unreachable`, `expire_predecessor`);
+/// nothing else is.
 pub struct Registry {
     bucket: Bucket,
     node: String,
     address: String,
     ttl_ms: u64,
+    /// A peer unreachable and unrenewed this long is dead (`expire_unreachable`).
+    suspect_ms: u64,
+    /// When this process started: a peer's record last renewed before this is
+    /// the previous process's (`expire_predecessor`).
+    started_ms: Option<u64>,
     /// The version of our own record we last wrote, so a renewal replaces
     /// exactly that and notices anyone else's write.
     own: RefCell<Option<Version>>,
@@ -92,6 +111,8 @@ impl Registry {
             node: node.to_owned(),
             address: address.to_owned(),
             ttl_ms,
+            suspect_ms: Timing::DEFAULT.suspect_ms,
+            started_ms: None,
             own: RefCell::new(None),
             instance: std::hash::BuildHasher::hash_one(
                 &std::collections::hash_map::RandomState::new(),
@@ -122,6 +143,22 @@ impl Registry {
     /// version that is still current (`Timing::contended_pause_ms`).
     pub const fn pause_when_contended(&self) -> Duration {
         self.contended_pause
+    }
+
+    /// With `Timing::suspect_ms` for a peer whose record is ended early, for a
+    /// lease whose times are not the default.
+    #[must_use]
+    pub const fn suspect_ms(mut self, suspect_ms: u64) -> Self {
+        self.suspect_ms = suspect_ms;
+        self
+    }
+
+    /// With when this process started (`expire_predecessor`). Unlike the
+    /// renewal times of the records it reads, it is this process's own.
+    #[must_use]
+    pub const fn started_ms(mut self, started_ms: u64) -> Self {
+        self.started_ms = Some(started_ms);
+        self
     }
 
     /// The next `NodeRecord::write`.
@@ -251,6 +288,85 @@ impl Registry {
             version = current_version;
         }
         Err(Error::Contended(key))
+    }
+
+    /// Ends peer `node`'s lease at `now_ms` when its record has gone unrenewed
+    /// for `suspect_ms`: this instance could not reach it, so it is taken for
+    /// dead, and waiting out the rest of its lease would keep its objects
+    /// unreachable. A peer that is alive is probably still renewing anyway; if
+    /// this write lands first, its next renewal revives it, as the record keeps
+    /// its `instance` (`renew`). While the record is younger than that it is
+    /// [`Unreachable::At`]: too recent to tell a dead node from one about to
+    /// renew, and endable then.
+    pub async fn expire_unreachable(&self, node: &str, now_ms: u64) -> Result<Unreachable> {
+        if node == self.node {
+            return Ok(Unreachable::Ended);
+        }
+        let key = node_key(node);
+        let Some((body, version)) = self.bucket.get(&key).await? else {
+            return Ok(Unreachable::Ended);
+        };
+        let record: NodeRecord = serde_json::from_slice(&body)?;
+        if record.expires_ms <= now_ms {
+            return Ok(Unreachable::Ended);
+        }
+        let endable_at = record.expires_ms.saturating_sub(self.ttl_ms) + self.suspect_ms;
+        if endable_at > now_ms {
+            return Ok(Unreachable::At(endable_at));
+        }
+        self.end_lease(&key, record, version, now_ms).await?;
+        Ok(Unreachable::Ended)
+    }
+
+    /// Ends peer `node`'s lease at `now_ms` when its record names this
+    /// instance's address and was last renewed before this process started
+    /// (`started_ms`): the previous process at this address, whose objects
+    /// this one claims rather than waiting out its lease. A live peer at this
+    /// address — two instances given one — renews, and stays.
+    pub async fn expire_predecessor(&self, node: &str, now_ms: u64) -> Result<bool> {
+        if node == self.node {
+            return Ok(false);
+        }
+        let Some(started_ms) = self.started_ms else {
+            return Ok(false);
+        };
+        let key = node_key(node);
+        let Some((body, version)) = self.bucket.get(&key).await? else {
+            return Ok(false);
+        };
+        let record: NodeRecord = serde_json::from_slice(&body)?;
+        if record.expires_ms <= now_ms
+            || record.address != self.address
+            || record.expires_ms.saturating_sub(self.ttl_ms) >= started_ms
+        {
+            return Ok(false);
+        }
+        self.end_lease(&key, record, version, now_ms).await
+    }
+
+    /// Writes `record`, read at `version` from `key`, with its lease ended at
+    /// `now_ms`: the record keeps everything else, under the guard of its
+    /// version, so a renewal in the meantime wins. Answers whether it wrote.
+    async fn end_lease(
+        &self,
+        key: &str,
+        mut record: NodeRecord,
+        version: Version,
+        now_ms: u64,
+    ) -> Result<bool> {
+        record.expires_ms = now_ms;
+        let body = serde_json::to_vec(&record)?;
+        if self
+            .bucket
+            .put_if(key, body, Guard::Match(version))
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        // Routes to it go before the next listing.
+        self.listed.borrow_mut().remove(&record.node);
+        Ok(true)
     }
 
     /// Marks this instance's record as draining from its next renewal.

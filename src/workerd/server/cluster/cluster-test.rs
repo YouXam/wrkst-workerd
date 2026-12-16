@@ -37,6 +37,7 @@ fn the_lease_holds_however_long_startup_takes_after_join() {
         lease_ms: 400,
         interval_ms: 10,
         renew_timeout_ms: 20,
+        list_ms: 30,
         list_timeout_ms: 20,
         retry_ms: 5,
         renew_attempt_ms: 10,
@@ -44,6 +45,7 @@ fn the_lease_holds_however_long_startup_takes_after_join() {
         contended_pause_ms: 5,
         max_skew_ms: 5,
         stall_ms: 50,
+        suspect_ms: 15,
     };
     let setup = Setup {
         url: String::new(),

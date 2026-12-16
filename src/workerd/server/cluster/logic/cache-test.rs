@@ -28,7 +28,7 @@ const LEASE: u64 = L.lease_ms;
 /// `CACHE_DST_SAFETY` overrides it.
 const SAFETY: u64 = 2 * L.max_skew_ms;
 const RENEW: u64 = L.interval_ms;
-const LIST: u64 = L.interval_ms;
+const LIST: u64 = L.list_ms;
 /// The bucket's clock at the simulation's start.
 const BASE: u64 = 1_000_000;
 /// How far a clock strays from its skew before it turns back.

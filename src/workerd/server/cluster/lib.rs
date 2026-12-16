@@ -10,7 +10,10 @@
 //! can tell an old bucket from its own:
 //!
 //! - `nodes/<node>.json`: one per running instance, with its address and a
-//!   lease expiry the instance renews. A peer is live while its lease is.
+//!   lease expiry the instance renews. A peer is live while its lease is; a
+//!   peer that cannot reach it and sees its record unrenewed, or that holds
+//!   an earlier process's record at its own address, ends the lease early
+//!   (`registry.rs`), so the node's objects are taken over in seconds.
 //! - `do/<namespace>/<actor>/leader.json`: one per Durable Object, naming its
 //!   leader and a leadership epoch. A claim is a conditional write; taking an
 //!   object over from a leader whose lease expired bumps the epoch.

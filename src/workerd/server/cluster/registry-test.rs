@@ -703,3 +703,80 @@ fn a_write_whose_copy_is_refused_waits_for_its_own_answer() {
         assert_eq!(fake.log(), [PUT]);
     });
 }
+
+#[test]
+fn an_unreachable_peer_whose_record_has_gone_unrenewed_has_its_lease_ended() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000).suspect_ms(4_500);
+        let b = Registry::new(bucket.clone(), "b", "b:1", 10_000);
+        // Renewed at 1s: live until 11s, endable at 5.5s.
+        b.renew(1_000).await.unwrap();
+        // Renewed within suspect_ms: left alone, and when it may be ended.
+        assert_eq!(
+            a.expire_unreachable("b", 5_499).await.unwrap(),
+            Unreachable::At(5_500)
+        );
+        // Its own record and a record that is not there: nothing to end.
+        a.renew(5_000).await.unwrap();
+        assert_eq!(
+            a.expire_unreachable("a", 5_500).await.unwrap(),
+            Unreachable::Ended
+        );
+        assert_eq!(
+            a.expire_unreachable("c", 5_500).await.unwrap(),
+            Unreachable::Ended
+        );
+        // Unrenewed for suspect_ms: its lease ends now, and keeps its identity.
+        assert_eq!(
+            a.expire_unreachable("b", 5_500).await.unwrap(),
+            Unreachable::Ended
+        );
+        let (body, _) = bucket.get(&node_key("b")).await.unwrap().unwrap();
+        let record: NodeRecord = serde_json::from_slice(&body).unwrap();
+        assert_eq!(record.expires_ms, 5_500);
+        assert_eq!(record.address, "b:1");
+        assert_eq!(record.instance, b.instance);
+        // Already ended: nothing more to write.
+        assert_eq!(
+            a.expire_unreachable("b", 6_000).await.unwrap(),
+            Unreachable::Ended
+        );
+        // b, alive after all, renews itself back at its next renewal.
+        assert_eq!(b.renew(6_000).await.unwrap(), 16_000);
+        let (body, _) = bucket.get(&node_key("b")).await.unwrap().unwrap();
+        let record: NodeRecord = serde_json::from_slice(&body).unwrap();
+        assert_eq!(record.expires_ms, 16_000);
+    });
+}
+
+#[test]
+fn the_previous_process_at_this_address_has_its_lease_ended() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        // The previous process at a:1 renewed at 9s (live until 19s) and died.
+        let gone = Registry::new(bucket.clone(), "old", "a:1", 10_000);
+        gone.renew(9_000).await.unwrap();
+        // A node at another address, however old its record.
+        let far = Registry::new(bucket.clone(), "far", "far:1", 10_000);
+        far.renew(9_000).await.unwrap();
+        // A live node at our address, renewing after we publish.
+        let live = Registry::new(bucket.clone(), "live", "a:1", 10_000);
+        live.renew(10_500).await.unwrap();
+        // We start at 10s.
+        let us = Registry::new(bucket.clone(), "new", "a:1", 10_000).started_ms(10_000);
+        us.renew(10_000).await.unwrap();
+        assert!(us.expire_predecessor("old", 10_100).await.unwrap());
+        let (body, _) = bucket.get(&node_key("old")).await.unwrap().unwrap();
+        let record: NodeRecord = serde_json::from_slice(&body).unwrap();
+        assert_eq!(record.expires_ms, 10_100);
+        assert_eq!(record.instance, gone.instance);
+        // Not at our address; at ours but renewing after we started; our own.
+        assert!(!us.expire_predecessor("far", 10_100).await.unwrap());
+        assert!(!us.expire_predecessor("live", 10_100).await.unwrap());
+        assert!(!us.expire_predecessor("new", 10_100).await.unwrap());
+        // Never a registry that has not said when it started.
+        let unknown = Registry::new(bucket.clone(), "unknown", "a:1", 10_000);
+        assert!(!unknown.expire_predecessor("old", 10_100).await.unwrap());
+    });
+}

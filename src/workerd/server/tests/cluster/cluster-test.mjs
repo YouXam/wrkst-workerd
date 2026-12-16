@@ -64,8 +64,9 @@
 //      environment, and forward Durable Object requests to each other. A
 //      binary from `workerd compile` without a cluster section cannot join.
 //
-// A takeover waits out a dead leader's lease (`LEASE_MS`), so each one here
-// costs that much: one test per mechanism. The simulations in ../../cluster
+// A takeover waits out a dead leader's suspect period (`Timing::suspect_ms`,
+// until a peer may end its lease) and opens the object from the bucket, so each
+// one here costs that much: one test per mechanism. The simulations in ../../cluster
 // (alarms-test.rs, capture-test.rs, leader-test.rs) search the cases.
 // These run there, not here, so not through a real binary and SQLite
 // (`git log -S'facet clones survive'` has the tests that did):
@@ -142,6 +143,10 @@ const COSTS = new Map([
   ['cluster: a node stopping under load hands its DOs to its peers', 7],
   ['cluster: a node whose event loop makes no progress fences', 7],
   ['cluster: a KV namespace survives its leader', 7],
+  [
+    'cluster: a restarted instance takes its previous objects over at once',
+    4,
+  ],
   [
     'cluster: a namespace from before cluster mode is imported into the bucket',
     6,
@@ -254,7 +259,7 @@ const TIME_DIVISOR = 4;
 // How long a node's lease lasts: a dead leader's DOs wait this long.
 const LEASE_MS = 20_000 / TIME_DIVISOR;
 // How often a node renews its lease, and how long a renewal may take.
-const RENEW_INTERVAL_MS = 3_000 / TIME_DIVISOR;
+const RENEW_INTERVAL_MS = 1_500 / TIME_DIVISOR;
 const RENEW_TIMEOUT_MS = 4_000 / TIME_DIVISOR;
 // How long a stopping node accepts requests at least.
 const GRACE_MS = 5_000 / TIME_DIVISOR;
@@ -262,7 +267,7 @@ const GRACE_MS = 5_000 / TIME_DIVISOR;
 // default, and how long a node's event loop may make no progress there
 // before the node fences.
 const SHORT_LEASE_MS = 20_000 / 10;
-const SHORT_RENEW_INTERVAL_MS = 3_000 / 10;
+const SHORT_RENEW_INTERVAL_MS = 1_500 / 10;
 const SHORT_LEASE_STALL_MS = 60_000 / 10;
 
 // A minimal harness specialized for the cluster test. Unlike server-harness.mjs
@@ -1021,7 +1026,7 @@ test('cluster: requests to non-leader are transparently forwarded', async () => 
 });
 
 test('cluster: killing the leader allows another node to take over', async () => {
-  await withCluster(2, async ({ nodes }) => {
+  await withCluster(2, async ({ nodes, bucket, nodeKeys }) => {
     // Prime the DO on whichever node ends up leading it.
     const initial = await fetchJson(
       nodes[0].httpPort,
@@ -1046,14 +1051,20 @@ test('cluster: killing the leader allows another node to take over', async () =>
     );
     assert.strictEqual(del.status, 200, JSON.stringify(del.body));
 
-    // Hard-kill the leader. SIGKILL leaves its lease record in place, so the
-    // survivor takes over once that lease expires.
+    // Hard-kill the leader. SIGKILL leaves its lease record in place.
+    const deadKey = nodeKeys.get(originalLeader);
+    const leaseOf = async () =>
+      JSON.parse(await bucket.get(`nodes/${deadKey}.json`)).expires_ms;
+    const leaseBefore = await leaseOf();
     await nodes[leaderIndex].stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+    const killedAt = Date.now();
 
-    // Hit the survivor repeatedly. Requests fail until the dead leader's lease
-    // expires; then the survivor takes leadership. The persisted count must be
-    // preserved. Each request is bounded: one that hung once held this test
-    // for nine minutes. The probe only reads, as a request that timed out
+    // Hit the survivor. Its first request for the object cannot reach the dead
+    // leader; it waits for the leader's record to go unrenewed for a suspect
+    // period (`Timing::suspect_ms`), ends its lease and takes leadership in that
+    // request -- well before the lease would have run out. The persisted count
+    // must be preserved. Each request is bounded: one that hung once held this
+    // test for nine minutes. The probe only reads, as a request that timed out
     // here may still run on the new leader.
     let response = null;
     let lastErr = null;
@@ -1069,9 +1080,22 @@ test('cluster: killing the leader allows another node to take over', async () =>
       }
       await sleep(200);
     }
+    const takeoverMs = Date.now() - killedAt;
     assert(
       response !== null && response.status === 200,
       `survivor never succeeded; last error: ${lastErr}`
+    );
+    assert(
+      takeoverMs < LEASE_MS / 2,
+      `takeover after ${takeoverMs} ms: the dead leader's lease lasts ${LEASE_MS} ms`
+    );
+    // The survivor ended the dead leader's lease when it could not reach it and
+    // its record had gone unrenewed, not when the lease ran out: the record now
+    // expires before the dead leader's own lease did.
+    const leaseAfter = await leaseOf();
+    assert(
+      leaseAfter < leaseBefore,
+      `the dead leader's record still expires at ${leaseAfter} (was ${leaseBefore})`
     );
     assert.strictEqual(
       response.body.nodeId,
@@ -1697,6 +1721,77 @@ test('cluster: a namespace from before cluster mode is imported into the bucket'
     const read = await fetchJson(node.httpPort, '/');
     assert.strictEqual(read.body.count, 4);
     assert.strictEqual(typeof read.body.fired, 'number');
+  } finally {
+    await Promise.all(
+      nodes.map((node) =>
+        node.stop({ signal: 'SIGKILL', timeoutMs: 5000 }).catch(() => {})
+      )
+    );
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Reusing the address a killed instance advertised, a restarted instance takes its objects
+// over at once: the record it finds at its address was last renewed before this process
+// published, so it is an earlier process's, and the address is this instance's now.
+test('cluster: a restarted instance takes its previous objects over at once', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'workerd-restart-'));
+  const bucket = await FakeS3.fresh('s3');
+  const disk = join(root, 'disk');
+  await mkdir(disk);
+  // Kept across both starts; the config binds its cluster port at 0, and any
+  // port but 0 is advertised as it is.
+  const advertise = '--cluster-advertise=127.0.0.1:47321';
+  const start = async (nodeId) => {
+    const node = new ClusterNode({
+      binary: env.WORKERD_BINARY,
+      config: env.WD_TEST_CONFIG,
+      configName: 'config',
+      localPath: disk,
+      s3Port: bucket.port,
+      nodeId,
+      extraArgs: [advertise],
+    });
+    await node.start();
+    return node;
+  };
+  const nodes = [];
+  try {
+    const first = await start('first');
+    nodes.push(first);
+    const initial = await fetchJson(first.httpPort, '/increment?name=restart');
+    assert.strictEqual(initial.status, 200, JSON.stringify(initial.body));
+    assert.strictEqual(initial.body.count, 1);
+    // Killed with its lease still running: waiting for that lease would take
+    // most of LEASE_MS.
+    await first.stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+    const second = await start('second');
+    nodes.push(second);
+    const restartedAt = Date.now();
+    let response = null;
+    let lastErr = null;
+    while (Date.now() - restartedAt < 10_000) {
+      try {
+        response = await fetchJson(second.httpPort, '/get?name=restart', {
+          timeoutMs: 5_000,
+        });
+        if (response.status === 200) break;
+      } catch (err) {
+        lastErr = err;
+      }
+      await sleep(100);
+    }
+    const takenMs = Date.now() - restartedAt;
+    assert(
+      response !== null && response.status === 200,
+      `the restarted instance never succeeded; last error: ${lastErr}`
+    );
+    assert(
+      takenMs < LEASE_MS / 2,
+      `taken over after ${takenMs} ms: the killed instance's lease lasts ${LEASE_MS} ms`
+    );
+    assert.strictEqual(response.body.count, 1);
+    assert.strictEqual(response.body.nodeId, 'second');
   } finally {
     await Promise.all(
       nodes.map((node) =>

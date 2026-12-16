@@ -47,6 +47,7 @@ use crate::leader::Leaders;
 use crate::leadership::Led;
 use crate::local::Local;
 use crate::namespace_hash;
+use crate::registry::Unreachable;
 use crate::s3::S3;
 
 /// The bucket layout's version, the last element of every key's prefix.
@@ -57,6 +58,10 @@ const FRESH_ATTEMPTS: usize = 3;
 
 /// How often each node looks for orphaned alarms (`alarms::Index::round`).
 const ORPHANS_EVERY_MS: u64 = 60 * 60 * 1000;
+
+/// How often `peer_unreachable` reads an unreachable peer's record while it waits for the record
+/// to become endable.
+const UNREACHABLE_POLL_MS: u64 = 250;
 
 pub struct Setup {
     /// `s3://<bucket>/<prefix>` or `gs://<bucket>/<prefix>`.
@@ -159,7 +164,12 @@ impl Cluster {
             &setup.address,
             setup.timing.lease_ms,
         );
-        let registry = Rc::new(registry.contended_pause(ms(setup.timing.contended_pause_ms)));
+        let registry = Rc::new(
+            registry
+                .contended_pause(ms(setup.timing.contended_pause_ms))
+                .suspect_ms(setup.timing.suspect_ms)
+                .started_ms(now_ms()),
+        );
         Rc::new(Self {
             alarms: Index::new(
                 bucket.clone(),
@@ -439,6 +449,35 @@ impl Cluster {
         self.leadership.forget_route(ns, actor, node);
     }
 
+    /// This instance could not reach `node`. Ends its lease once its record has gone unrenewed
+    /// for `Timing::suspect_ms`, waiting for that if the record is still recent, so that the
+    /// node's objects are claimed now rather than when its lease would have run out
+    /// (`Registry::expire_unreachable`). A record renewed while waiting is a node that is
+    /// alive, and unreachable from here rather than gone: this answers false at once.
+    pub async fn peer_unreachable(&self, node: &str) -> bool {
+        let mut endable_at = None;
+        loop {
+            let now = now_ms();
+            match self.registry.expire_unreachable(node, now).await {
+                Ok(Unreachable::Ended) => {
+                    tracing::warn!("{node} is unreachable and not renewing; ended its lease");
+                    return true;
+                }
+                Ok(Unreachable::At(at)) => {
+                    if endable_at.is_some_and(|was| was != at) {
+                        return false;
+                    }
+                    endable_at = Some(at);
+                    tokio::time::sleep(ms(at.saturating_sub(now).min(UNREACHABLE_POLL_MS))).await;
+                }
+                Err(e) => {
+                    tracing::warn!("ending an unreachable peer's lease ({node}): {e}");
+                    return false;
+                }
+            }
+        }
+    }
+
     /// The MAC a peer call carries. The cluster key is used only through
     /// labelled derivations, so no two uses share a key: this, with each
     /// message labelled, and the channel token key.
@@ -459,7 +498,7 @@ impl Cluster {
         }
     }
 
-    /// Lists the peers every `Timing::interval_ms` until this instance
+    /// Lists the peers every `Timing::list_ms` until this instance
     /// leaves the cluster. When a round fails to reach the bucket or times
     /// out, cached routes stay valid until a later listing succeeds
     /// (`Registry::stalled`); failures are logged, never fatal. Never
@@ -475,7 +514,7 @@ impl Cluster {
                 Ok(Err(e)) => tracing::warn!("listing the cluster failed: {e}"),
                 Err(_) => tracing::warn!("listing the cluster timed out"),
             }
-            tokio::time::sleep(ms(timing.interval_ms)).await;
+            tokio::time::sleep(ms(timing.list_ms)).await;
         }
     }
 

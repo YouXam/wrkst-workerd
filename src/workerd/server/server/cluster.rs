@@ -724,43 +724,55 @@ impl ClusterNode {
         class: &str,
         actor: &str,
     ) -> Result<Leader> {
-        let now = cluster::now_ms();
-        let route = self
-            .cluster
-            .acquire_or_route(namespace, actor, now)
-            .await
-            .map_err(|e| match e {
-                cluster::Error::NotHere(_) => moved(&format!("{namespace}/{actor}: {e}")),
-                e => kj::disconnected!("{namespace}/{actor}: {e}"),
-            })?;
-        let (node, address, stale) = match route {
-            Route::Led(epoch) => return Ok(Leader::Here(epoch)),
-            Route::Releasing(epoch) => return Ok(Leader::Releasing(epoch)),
-            Route::Remote {
-                node,
-                address,
-                stale,
-            } => (node, address, stale),
-        };
-        if stale {
-            let cluster = Rc::clone(&self.cluster);
-            let (namespace, actor) = (namespace.to_owned(), actor.to_owned());
-            self.factory.spawn_detached(async move {
-                let _ = cluster.refresh_route(&namespace, &actor, now).await;
-            });
+        let mut waited = false;
+        loop {
+            let now = cluster::now_ms();
+            let route = self
+                .cluster
+                .acquire_or_route(namespace, actor, now)
+                .await
+                .map_err(|e| match e {
+                    cluster::Error::NotHere(_) => moved(&format!("{namespace}/{actor}: {e}")),
+                    e => kj::disconnected!("{namespace}/{actor}: {e}"),
+                })?;
+            let (node, address, stale) = match route {
+                Route::Led(epoch) => return Ok(Leader::Here(epoch)),
+                Route::Releasing(epoch) => return Ok(Leader::Releasing(epoch)),
+                Route::Remote {
+                    node,
+                    address,
+                    stale,
+                } => (node, address, stale),
+            };
+            if stale {
+                let cluster = Rc::clone(&self.cluster);
+                let (namespace, actor) = (namespace.to_owned(), actor.to_owned());
+                self.factory.spawn_detached(async move {
+                    let _ = cluster.refresh_route(&namespace, &actor, now).await;
+                });
+            }
+            let session = match self.session(&node, &address).await {
+                Ok(session) => session,
+                Err(e) => {
+                    // Unreachable: its own record, not the listing, tells whether it still leads
+                    // the object (`forget_route`). If it is gone and its record stops being
+                    // renewed, end its lease here, waiting for the record to say so, and claim
+                    // the object in this request rather than fail it for a retry.
+                    self.cluster.forget_route(namespace, actor, &node);
+                    if !waited && self.cluster.peer_unreachable(&node).await {
+                        waited = true;
+                        continue;
+                    }
+                    return Err(kj::disconnected!("{namespace}/{actor} on {node}: {e}"));
+                }
+            };
+            // A channel per stub, so a stub stays with the instance it reached.
+            let connection = RpcConnection {
+                client: ffi::rpc_client_debug_actor(&session.client, service, class, actor)?,
+                down: Rc::clone(&session.down),
+            };
+            return Ok(Leader::Remote(Rc::new(connection), node));
         }
-        let session = self.session(&node, &address).await.map_err(|e| {
-            // Unreachable: its own record, not the listing, tells whether it still leads the
-            // object (`forget_route`).
-            self.cluster.forget_route(namespace, actor, &node);
-            kj::disconnected!("{namespace}/{actor} on {node}: {e}")
-        })?;
-        // A channel per stub, so a stub stays with the instance it reached.
-        let connection = RpcConnection {
-            client: ffi::rpc_client_debug_actor(&session.client, service, class, actor)?,
-            down: Rc::clone(&session.down),
-        };
-        Ok(Leader::Remote(Rc::new(connection), node))
     }
 
     /// Service `service` on node `node`, over this instance's session to it: an HTTP channel to

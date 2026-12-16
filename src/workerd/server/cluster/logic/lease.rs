@@ -17,8 +17,11 @@ pub struct Timing {
     /// A node's lease. A peer whose record has not been renewed for a full
     /// lease is dead, so the lease spans several rounds.
     pub lease_ms: u64,
-    /// Renewals every 3 s, each bounded at 4 s, a failed one retried every
-    /// second.
+    /// Renewals every 1.5 s, each bounded at 4 s, a failed one retried every
+    /// second. Short enough that a peer which cannot reach this node and
+    /// sees its record unrenewed for `suspect_ms` — one interval and a
+    /// renewal's resend time — takes its objects over within seconds. Under
+    /// R2's limit of about one write a second to one key.
     ///
     /// A node rides out about 8 s of bucket trouble and fences while its
     /// lease holds. R2 stalls writes ~5.5 s at every 5-minute mark; a 2 s
@@ -26,6 +29,11 @@ pub struct Timing {
     pub interval_ms: u64,
     pub renew_timeout_ms: u64,
     pub list_timeout_ms: u64,
+    /// A listing of the peers every 3 s (`Cluster::list_loop`): what routes
+    /// and alarms are refreshed by, and how soon a dead node is seen dead
+    /// without a request finding it so. Slower than renewals: a listing
+    /// reads every peer's record.
+    pub list_ms: u64,
     pub retry_ms: u64,
     /// A round's bucket request that has not answered within its round's
     /// bound is sent once more, the first copy kept in flight
@@ -72,20 +80,28 @@ pub struct Timing {
     /// thread rides out, and is short enough that peers take a stuck node's
     /// objects over within a few leases more.
     pub stall_ms: u64,
+    /// A peer that cannot be reached and whose record has gone unrenewed this long is dead: its
+    /// lease is ended early (`Registry::expire_unreachable`), so its objects are taken over this
+    /// long after its last renewal rather than after a whole lease. A renewal answers in
+    /// `renew_attempt_ms` or its copy is sent again, so a live peer's record is never older than
+    /// `interval_ms` plus that: one renewal interval and a half.
+    pub suspect_ms: u64,
 }
 
 impl Timing {
     pub const DEFAULT: Self = Self {
         lease_ms: 20_000,
-        interval_ms: 3_000,
+        interval_ms: 1_500,
         renew_timeout_ms: 4_000,
         list_timeout_ms: 2_000,
+        list_ms: 3_000,
         retry_ms: 1_000,
         renew_attempt_ms: 1_500,
         list_attempt_ms: 1_000,
         contended_pause_ms: 1_000,
         max_skew_ms: 2_000,
         stall_ms: 60_000,
+        suspect_ms: 3_000,
     };
 
     /// `DEFAULT` with every time divided by `divisor`: for tests, which
@@ -100,28 +116,32 @@ impl Timing {
             interval_ms: t.interval_ms / divisor,
             renew_timeout_ms: t.renew_timeout_ms / divisor,
             list_timeout_ms: t.list_timeout_ms / divisor,
+            list_ms: t.list_ms / divisor,
             retry_ms: t.retry_ms / divisor,
             renew_attempt_ms: t.renew_attempt_ms / divisor,
             list_attempt_ms: t.list_attempt_ms / divisor,
             contended_pause_ms: t.contended_pause_ms / divisor,
             max_skew_ms: t.max_skew_ms / divisor,
             stall_ms: t.stall_ms / divisor,
+            suspect_ms: t.suspect_ms / divisor,
         };
         (!divided.times().contains(&0)).then_some(divided)
     }
 
-    const fn times(self) -> [u64; 10] {
+    const fn times(self) -> [u64; 12] {
         [
             self.lease_ms,
             self.interval_ms,
             self.renew_timeout_ms,
             self.list_timeout_ms,
+            self.list_ms,
             self.retry_ms,
             self.renew_attempt_ms,
             self.list_attempt_ms,
             self.contended_pause_ms,
             self.max_skew_ms,
             self.stall_ms,
+            self.suspect_ms,
         ]
     }
 

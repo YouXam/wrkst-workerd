@@ -28,6 +28,7 @@ fn timing(lease_ms: u64) -> Timing {
         lease_ms,
         interval_ms: 10,
         renew_timeout_ms: lease_ms / 2,
+        list_ms: 30,
         list_timeout_ms: lease_ms / 2,
         retry_ms: 5,
         renew_attempt_ms: lease_ms / 4,
@@ -35,6 +36,7 @@ fn timing(lease_ms: u64) -> Timing {
         contended_pause_ms: 5,
         max_skew_ms: lease_ms / 20,
         stall_ms: 2 * lease_ms,
+        suspect_ms: 3 * lease_ms / 2,
     }
 }
 

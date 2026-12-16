@@ -120,13 +120,12 @@ impl Timing {
     }
 }
 
-// `Cluster::maintain` renews (at most `renew_timeout_ms`), lists (at most
-// `list_timeout_ms`) and sleeps `interval_ms`, and a listing counts from its
-// start once it returns: a node whose bucket answers in time never goes
-// stale.
+// `Cluster::list_loop` lists (at most `list_timeout_ms`) every `list_ms`, and a
+// listing counts from its start once it returns: a node whose bucket answers in
+// time never goes stale.
 const _: () = {
     let (t, l) = (Timing::DEFAULT, crate::lease::Timing::DEFAULT);
-    let gap = 2 * l.list_timeout_ms + l.interval_ms + l.renew_timeout_ms;
+    let gap = 2 * l.list_timeout_ms + l.list_ms + l.renew_timeout_ms;
     assert!(t.stale_ms >= gap + 4_000);
 };
 

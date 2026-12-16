@@ -83,23 +83,45 @@ fn peers_are_the_live_registrations() {
 }
 
 #[test]
-fn a_restart_never_routes_to_its_previous_instance() {
+fn a_restart_takes_its_previous_instance_over_at_once() {
     block_on(async {
         let store = Bucket::memory("");
         let (a, a_lead) = node(&store, "a");
         a.renew(0).await.unwrap();
         open_x(&a_lead).await;
         // The process restarts at a's address with a fresh node id while
-        // a's record is still live: routing there would reach itself.
+        // a's record is still live: routing there would reach itself, and a
+        // is gone (its record was last renewed before this process published).
+        // The restart ends a's lease and claims, without waiting it out.
         let bucket = store.at("cluster");
-        let a_ = Rc::new(Registry::new(bucket.clone(), "a_", "a:1", TTL));
+        let a_ = Rc::new(Registry::new(bucket.clone(), "a_", "a:1", TTL).started_ms(1_000));
         a_.renew(1_000).await.unwrap();
         let a_lead_ = Leadership::new(bucket, a_);
         let claim = a_lead_.acquire_or_route("ns", "x", 1_000).await;
-        assert!(matches!(claim, Err(Error::NotHere(_))), "{claim:?}");
-        // Once a's lease ends, the restart takes it over.
-        let claim = a_lead_.acquire_or_route("ns", "x", 11_000).await;
         assert_eq!(claim.unwrap(), led(2));
+    });
+}
+
+#[test]
+fn a_live_peer_at_our_address_keeps_its_objects() {
+    block_on(async {
+        // Two instances given one address: the other is renewing, so a request
+        // for its object is refused as looping back, not taken over.
+        let store = Bucket::memory("");
+        let bucket = store.at("cluster");
+        let us = Rc::new(Registry::new(bucket.clone(), "us", "us:1", TTL).started_ms(1_000));
+        us.renew(1_000).await.unwrap();
+        let us_lead = Leadership::new(bucket.clone(), Rc::clone(&us));
+        let peer = Rc::new(Registry::new(bucket.clone(), "peer", "us:1", TTL));
+        peer.renew(2_000).await.unwrap();
+        let peer_lead = Leadership::new(bucket, peer);
+        assert_eq!(
+            peer_lead.acquire_or_route("ns", "x", 2_000).await.unwrap(),
+            led(1)
+        );
+        assert!(peer_lead.open("ns", "x", 1).await.unwrap());
+        let claim = us_lead.acquire_or_route("ns", "x", 2_500).await;
+        assert!(matches!(claim, Err(Error::NotHere(_))), "{claim:?}");
     });
 }
 

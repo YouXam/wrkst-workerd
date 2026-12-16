@@ -255,10 +255,19 @@ impl Leadership {
                         self.registry.live(&record.node, now_ms).await?
                     };
                     if let Some(peer) = peer {
-                        // An earlier process at our address, restarted
-                        // before its lease ran out: a route there loops back
-                        // here. Its lease, not a route, ends this.
+                        // An earlier process at our address, restarted before
+                        // its lease ran out: a route there loops back here. We
+                        // hold its address, so it is gone: end its lease and
+                        // claim. A live peer there — two instances given one
+                        // address — renews, and stays.
                         if peer.address == self.registry.advertise() {
+                            if self
+                                .registry
+                                .expire_predecessor(&record.node, now_ms)
+                                .await?
+                            {
+                                continue;
+                            }
                             return Err(Error::NotHere(format!(
                                 "{key}: led by this address's previous instance"
                             )));
