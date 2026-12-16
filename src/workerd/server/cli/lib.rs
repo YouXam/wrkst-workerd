@@ -21,6 +21,7 @@ mod config;
 mod deploy;
 mod deployments;
 mod help;
+mod import;
 mod process;
 mod repl;
 #[cfg(target_os = "linux")]
@@ -131,6 +132,10 @@ fn run_compiled(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per command, each a call into its module"
+)]
 fn run_command(args: args::Main, executable: Option<Executable>) -> workerd_server::Result<i32> {
     type T = args::Main;
 
@@ -223,6 +228,16 @@ fn run_command(args: args::Main, executable: Option<Executable>) -> workerd_serv
             const_name,
             deploy,
         } => Ok(run_deploy(&project, const_name, &deploy, executable)),
+        args::Command::ImportDurableObjects {
+            config,
+            const_name,
+            import,
+        } => Ok(run_import(
+            config,
+            const_name.const_name,
+            &import,
+            executable,
+        )),
         args::Command::Repl { repl } => {
             if !repl.experimental {
                 usage_error::<T>(
@@ -314,6 +329,69 @@ fn run_deploy(
             );
             0
         }
+        Err(errors) => failed(errors),
+    }
+}
+
+/// `workerd import-durable-objects`: the Durable Objects each instance kept on its disk before
+/// cluster mode, into the cluster's bucket; the exit status.
+fn run_import(
+    config: args::ConfigFileArgs,
+    const_name: Option<String>,
+    import: &args::ImportArgs,
+    executable: Option<Executable>,
+) -> i32 {
+    type T = args::Main;
+
+    if !import.experimental {
+        usage_error::<T>(
+            "The import-durable-objects command is experimental. Pass --experimental to use it.",
+        );
+    }
+    let process = Process::new(executable, None, Vec::new());
+    let config = load_config::<T>(
+        config,
+        const_name,
+        &process,
+        &RunOptions::default(),
+        import.data_dir.as_deref(),
+        import.experimental,
+    );
+    // The cluster's key and bucket from the environment where it sets them, as serve reads them.
+    let flags = ClusterFlags {
+        address: None,
+        advertise: None,
+        can_join: false,
+    };
+    let config = match config.with_cluster(&flags, Some(&cluster_var as Env<'_>)) {
+        Ok(config) => config,
+        Err(ClusterError::Usage(error)) => usage_error::<T>(error),
+        Err(ClusterError::Environment(error)) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let bytes = config.to_bytes();
+    let failed = |errors: Vec<String>| {
+        for error in errors {
+            eprintln!("{error}");
+        }
+        1
+    };
+    let (bucket, options) = match deployments::cluster_bucket(&bytes, None, None) {
+        Ok(Some(bucket)) => bucket,
+        Ok(None) => usage_error::<T>(
+            "import-durable-objects: the config has no cluster, so it names no bucket.",
+        ),
+        Err(errors) => return failed(errors),
+    };
+    let directories = args::override_map(import.directory_overrides.clone());
+    let stored = match crate::import::stored(&bytes, &directories) {
+        Ok(stored) => stored,
+        Err(errors) => return failed(errors),
+    };
+    match crate::import::run(&bucket, &options, &stored) {
+        Ok(()) => 0,
         Err(errors) => failed(errors),
     }
 }

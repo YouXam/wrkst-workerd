@@ -139,7 +139,7 @@ pub fn add(
 /// Returns the config's cluster bucket URL and options after checking its addresses.
 ///
 /// Returns `None` if the config has no cluster, or errors ready to print if validation fails.
-fn cluster_bucket(
+pub fn cluster_bucket(
     bytes: &[u8],
     address: Option<&str>,
     advertise: Option<&str>,
@@ -169,7 +169,7 @@ fn cluster_bucket(
     Ok(Some((url, options)))
 }
 
-fn text(text: capnp::Result<capnp::text::Reader<'_>>) -> capnp::Result<String> {
+pub fn text(text: capnp::Result<capnp::text::Reader<'_>>) -> capnp::Result<String> {
     Ok(text?.to_string()?)
 }
 

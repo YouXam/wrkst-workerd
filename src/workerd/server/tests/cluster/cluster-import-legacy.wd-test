@@ -1,0 +1,38 @@
+# Copyright (c) 2026 Cloudflare, Inc.
+# Licensed under the Apache 2.0 license found in the LICENSE file or at:
+#     https://opensource.org/licenses/Apache-2.0
+
+# The namespace `cluster-import.wd-test` serves from the cluster, as an instance served it before
+# cluster mode: no cluster, its objects in the disk service's directory. The test runs it, kills
+# it, and imports its disk; the cluster config is this one's, plus the cluster.
+
+using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = .services,
+  sockets = .sockets,
+);
+
+const services :List(Workerd.Service) = [
+  # The harness gives the node its own directory for this (`--directory-path`).
+  ( name = "local", disk = ( writable = true, allowDotfiles = true ) ),
+  ( name = "main", worker = .worker ),
+];
+
+const sockets :List(Workerd.Socket) = [
+  ( name = "http", address = "*:0", http = (), service = "main" ),
+];
+
+const worker :Workerd.Worker = (
+  modules = [
+    ( name = "cluster-import-worker.js", esModule = embed "cluster-import-worker.js" ),
+  ],
+  compatibilityDate = "2026-01-01",
+  bindings = [
+    ( name = "COUNTER", durableObjectNamespace = "Counter" ),
+  ],
+  durableObjectNamespaces = [
+    ( className = "Counter", uniqueKey = "counter" ),
+  ],
+  durableObjectStorage = ( localDisk = "local" ),
+);

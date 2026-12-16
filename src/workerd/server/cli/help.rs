@@ -199,6 +199,7 @@ Usage:
   workerd bench <config> [filter]    Run its bench handlers
   workerd compile <config> > app     Build a self-contained binary
   workerd repl [config]              Evaluate JavaScript (experimental)
+  workerd import-durable-objects <config>  Import Durable Objects (experimental)
   workerd <command> -h               Its options, as in workerd serve -h
 
 Quick start:
@@ -410,6 +411,39 @@ Cap'n Proto configs:
   <const> names its constant.
   -b, --binary                       [project] is an encoded config; - is stdin
   -I, --import-path <dir>            Search dir for imports that start /
+";
+
+pub const IMPORT: &str = "\
+workerd import-durable-objects: copy Durable Objects kept on a disk into
+a cluster's bucket (experimental).
+
+Usage:
+  workerd import-durable-objects --experimental <config> [<const>]
+      [-d <name>=<dir>] [--data-dir <dir>]
+
+Before cluster mode, each instance kept a namespace's Durable Objects in
+a directory on its own disk: <durableObjectStorage.localDisk>/<uniqueKey>.
+A cluster keeps them in its bucket instead, and refuses a directory that
+still holds them. This command copies every object of every namespace the
+config gives a localDisk into the bucket, then marks the directory as the
+cluster's. Stop the cluster, and every old instance serving these
+directories, first: with an instance live, or an old one holding a
+namespace's .workerd-lease, it refuses.
+
+Each object becomes the state its first claim recovers, with its alarms
+(metadata.sqlite) indexed so that they still run, and its files stay where
+they are: until an object is claimed, the old workerd still reads it.
+
+Options:
+  -d, --directory-path <name>=<dir>  A disk service's directory, as for serve
+      --data-dir <dir>               A wrangler config's state directory
+  -b, --binary                       <config> is an encoded config; - is stdin
+  -I, --import-path <dir>            Search dir for imports that start /
+      --experimental                 Required
+      --verbose                      Log to stderr
+  -h, --help                         Print this help
+  The bucket is the config's cluster.bucket (WORKERD_CLUSTER_BUCKET when
+  set), with its cluster.bucketOptions.
 ";
 
 pub const REPL: &str = "\

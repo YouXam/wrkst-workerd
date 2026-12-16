@@ -143,6 +143,10 @@ const COSTS = new Map([
   ['cluster: a node whose event loop makes no progress fences', 7],
   ['cluster: a KV namespace survives its leader', 7],
   [
+    'cluster: a namespace from before cluster mode is imported into the bucket',
+    6,
+  ],
+  [
     "cluster: a stopping node's DOs finish calls to themselves and across nodes",
     7,
   ],
@@ -1625,6 +1629,82 @@ test('cluster: a KV namespace survives its leader', async () => {
     assert.strictEqual((await kv(survivor, 'gc', {})).status, 200);
     assert.deepStrictEqual(await bucket.list('services/kv/'), []);
   });
+});
+
+// A namespace's objects on an instance's disk, from before cluster mode, go into the bucket:
+// `import-durable-objects` writes each as the state a first claim recovers, and indexes its
+// alarms, so that an idle object's alarm still runs without a request to wake it.
+test('cluster: a namespace from before cluster mode is imported into the bucket', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'workerd-import-'));
+  const bucket = await FileBucket.fresh(root);
+  // The directory the instance without a cluster keeps its objects in.
+  const disk = join(root, 'legacy');
+  await mkdir(disk, { recursive: true });
+  const nodes = [];
+  try {
+    // A node without a cluster: it counts to three, and sets an alarm shortly ahead.
+    const legacy = new ClusterNode({
+      binary: env.WORKERD_BINARY,
+      config: env.LEGACY_CONFIG,
+      configName: 'config',
+      localPath: disk,
+      s3Port: bucket.port,
+      nodeId: 'legacy',
+    });
+    nodes.push(legacy);
+    await legacy.start();
+    for (let i = 1; i <= 3; i++) {
+      const read = await fetchJson(legacy.httpPort, '/');
+      assert.deepStrictEqual(read.body, { count: i, fired: null });
+    }
+    await fetchJson(legacy.httpPort, '/set-alarm?ms=2000');
+    // Killed, not stopped: its last commits are in its databases' WALs, which the import folds
+    // into the copies it writes.
+    await legacy.stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+
+    // The command copies the disk's namespace into the bucket, and marks the directory.
+    const stdout = execFileSync(
+      env.WORKERD_BINARY,
+      [
+        'import-durable-objects',
+        env.CLUSTER_CONFIG,
+        'config',
+        '--experimental',
+        `--directory-path=local=${disk}`,
+      ],
+      { env: { ...env, ...bucket.env }, encoding: 'utf8', timeout: 30_000 }
+    );
+    assert.match(
+      stdout,
+      /1 imported, 0 already in the bucket, 0 empty, 1 alarm\(s\)/
+    );
+    assert.strictEqual((await stat(join(disk, 'counter', '.cluster'))).size, 0);
+
+    // A cluster node on the same disk serves the count; and the alarm the import indexed ran
+    // before a request reached the object, which a request alone would have left to run after.
+    const node = new ClusterNode({
+      binary: env.WORKERD_BINARY,
+      config: env.CLUSTER_CONFIG,
+      configName: 'config',
+      localPath: disk,
+      s3Port: bucket.port,
+      nodeId: 'node0',
+      env: bucket.env,
+    });
+    nodes.push(node);
+    await node.start();
+    await sleep(3000);
+    const read = await fetchJson(node.httpPort, '/');
+    assert.strictEqual(read.body.count, 4);
+    assert.strictEqual(typeof read.body.fired, 'number');
+  } finally {
+    await Promise.all(
+      nodes.map((node) =>
+        node.stop({ signal: 'SIGKILL', timeoutMs: 5000 }).catch(() => {})
+      )
+    );
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // Where a Durable Object's records are in the bucket: a hash of its

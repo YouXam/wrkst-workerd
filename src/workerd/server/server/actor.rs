@@ -670,10 +670,11 @@ impl ActorNamespace {
 
 /// Marks a namespace's `directory` as the cluster's. The cluster replaces an
 /// object's database with the bucket's copy, so a directory holding Durable
-/// Objects from before cluster mode is refused rather than deleted.
+/// Objects from before cluster mode is refused rather than deleted, unless
+/// `import-durable-objects` has put them in the bucket and marked it.
 fn claim_directory(directory: &str) -> Result<()> {
     let directory = std::path::Path::new(directory);
-    let marker = directory.join(".cluster");
+    let marker = directory.join(::cluster::MARKER);
     if marker.exists() {
         return Ok(());
     }
@@ -685,7 +686,7 @@ fn claim_directory(directory: &str) -> Result<()> {
     if held {
         return Err(kj::failed!(
             "{} holds Durable Objects from before cluster mode, which the cluster would \
-             replace: move them away",
+             replace: run `workerd import-durable-objects` on it, or move them away",
             directory.display()
         ));
     }

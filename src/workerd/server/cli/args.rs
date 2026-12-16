@@ -124,6 +124,18 @@ pub enum Command {
         #[command(flatten)]
         repl: ReplArgs,
     },
+
+    #[command(override_help = help::IMPORT)]
+    ImportDurableObjects {
+        #[command(flatten)]
+        config: ConfigFileArgs,
+
+        #[command(flatten)]
+        const_name: ConstNameArg,
+
+        #[command(flatten)]
+        import: ImportArgs,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -243,6 +255,18 @@ pub struct DeployArgs {
 
     #[arg(short, long)]
     pub binary: bool,
+
+    #[arg(long)]
+    pub experimental: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArgs {
+    #[arg(short = 'd', long = "directory-path", value_name = "name>=<dir", value_parser = parse_override)]
+    pub directory_overrides: Vec<Override>,
+
+    #[arg(long, value_name = "dir")]
+    pub data_dir: Option<String>,
 
     #[arg(long)]
     pub experimental: bool,

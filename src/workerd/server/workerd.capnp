@@ -143,8 +143,10 @@ struct ClusterConfig {
   # bumps its leadership epoch. Instances need no shared filesystem:
   # `durableObjectStorage.localDisk` is each instance's own disk. Durable Objects stored in memory
   # stay local to each instance. The bucket's copy of an object replaces the instance's, so a
-  # `localDisk` already holding Durable Objects from before cluster mode is refused at startup; they
-  # are not imported.
+  # `localDisk` already holding Durable Objects from before cluster mode is refused at startup.
+  # `workerd import-durable-objects`, given the config, copies them into the bucket first, alarms
+  # included, and marks the directory; the objects' files stay until their first claim replaces
+  # them.
   #
   # All instances in the cluster MUST have identical configuration: any instance may forward any
   # request to any other and it must produce the same result. During a rolling upgrade, instances

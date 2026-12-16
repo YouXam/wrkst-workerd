@@ -1,0 +1,22 @@
+# Copyright (c) 2026 Cloudflare, Inc.
+# Licensed under the Apache 2.0 license found in the LICENSE file or at:
+#     https://opensource.org/licenses/Apache-2.0
+
+# The cluster `import-durable-objects` fills: cluster-import-legacy.wd-test's namespace, which
+# an instance kept on its disk before cluster mode, served from the cluster's bucket. The test
+# passes the bucket in WORKERD_CLUSTER_BUCKET.
+
+using Workerd = import "/workerd/workerd.capnp";
+using Legacy = import "cluster-import-legacy.wd-test";
+
+const config :Workerd.Config = (
+  services = Legacy.services,
+  sockets = Legacy.sockets,
+  cluster = (
+    bucket = "file:///unused",
+    address = "127.0.0.1:0",
+    key = "test-cluster-shared-secret-of-32-bytes",
+    stopTimeoutMs = 10000,
+    unsafeTimeDivisor = 4,
+  ),
+);
