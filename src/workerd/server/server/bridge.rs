@@ -976,6 +976,22 @@ pub mod ffi {
         fn new_jsgify_websocket_errors() -> KjOwn<WebSocketErrorHandler>;
         /// A `connect()` event delivering one UDP flow, addressed as `address`.
         fn new_udp_connect_event(address: &str, flow: Box<UdpFlow>) -> KjOwn<CustomEvent>;
+        /// An event that closes every WebSocket a live actor holds with `code` and `reason`: its
+        /// hibernatable ones and those accepted on it. It never leaves the process.
+        fn new_websocket_drain_event(code: u16, reason: &str) -> KjOwn<CustomEvent>;
+        /// Delivers a custom event to a started request's interface.
+        async fn worker_interface_custom_event(
+            interface: Pin<&mut WorkerInterface>,
+            event: KjOwn<CustomEvent>,
+        ) -> Result<CustomEventResult>;
+        /// Closes every hibernated WebSocket of `manager` at the kj layer with `code` and
+        /// `reason`, dispatching no events: for an actor that is not live to take the drain
+        /// event.
+        async fn hibernation_manager_close_all_for_drain(
+            manager: &HibernationManager,
+            code: u16,
+            reason: &str,
+        ) -> Result<()>;
 
         type TokenUsage;
         /// Channel tokens (channel-token.h): what restores a channel later, over RPC or from

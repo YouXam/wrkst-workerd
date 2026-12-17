@@ -561,6 +561,16 @@ kj::Own<kj::HttpService::ConnectResponse> new_host_connect_response(
 kj::Own<kj::WebSocketErrorHandler> new_jsgify_websocket_errors();
 kj::Own<WorkerInterface::CustomEvent> new_udp_connect_event(
     ::rust::Str address, ::rust::Box<UdpFlow> flow);
+/// An event that closes every WebSocket a live actor holds with `code` and `reason`: its
+/// hibernatable ones and those accepted on it. It never leaves the process.
+kj::Own<WorkerInterface::CustomEvent> new_websocket_drain_event(uint16_t code, ::rust::Str reason);
+/// Delivers a custom event to a started request's interface.
+kj::Promise<rust::worker::CustomEventResult> worker_interface_custom_event(
+    WorkerInterface& worker, kj::Own<WorkerInterface::CustomEvent> event);
+/// Closes every hibernated WebSocket of `manager` at the kj layer with `code` and `reason`,
+/// dispatching no events: for an actor that is not live to take the drain event.
+kj::Promise<void> hibernation_manager_close_all_for_drain(
+    const Worker::Actor::HibernationManager& manager, uint16_t code, ::rust::Str reason);
 
 // Channel tokens, through the factory's ChannelTokenHandler.
 kj::Own<PendingToken> factory_encode_subrequest_token(const WorkerFactory& factory,

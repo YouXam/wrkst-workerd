@@ -224,6 +224,7 @@ const COSTS = new Map([
   ['cluster: a request that reached a draining leader is not replayed', 3],
   ['cluster: a node serves beside deployments it cannot serve', 3],
   ['cluster: a file:// bucket keeps serving while it takes a large DO over', 8],
+  ['cluster: a draining node closes its DO WebSockets with 1001 at once', 4],
 ]);
 
 // Runs this shard's share of the tests, in the order they were declared.
@@ -5136,5 +5137,71 @@ test('cluster: a file:// bucket keeps serving while it takes a large DO over', a
   }
 });
 
+
+// Opens a WebSocket to the node's DO `name`; resolves to the socket and a promise of its close
+// event, with the code and when it came.
+function openSocket(port, path) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+    const close = new Promise((resolve) =>
+      ws.addEventListener('close', (event) => resolve({ code: event.code, at: Date.now() }))
+    );
+    ws.addEventListener(
+      'open',
+      () => resolve({ ws, close }),
+      { once: true }
+    );
+    ws.addEventListener('error', () => reject(new Error(`${path}: WebSocket failed`)), {
+      once: true,
+    });
+  });
+}
+
+function echo(ws, text) {
+  return new Promise((resolve, reject) => {
+    ws.addEventListener('message', function onMessage(event) {
+      ws.removeEventListener('message', onMessage);
+      if (event.data === text) resolve();
+      else reject(new Error(`echo: got ${event.data}`));
+    });
+    ws.send(text);
+  });
+}
+
+// A handoff closes the object's WebSockets with 1001 as it begins, both plain accepted ones and
+// hibernatable ones, rather than waiting out the in-flight deadline and dropping them.
+test('cluster: a draining node closes its DO WebSockets with 1001 at once', async () => {
+  await withCluster(
+    2,
+    async ({ nodes }) => {
+      const plain = await openSocket(nodes[0].httpPort, '/ws?name=ws&kind=plain');
+      const hibernatable = await openSocket(
+        nodes[0].httpPort,
+        '/ws?name=ws&kind=hibernatable'
+      );
+      await echo(plain.ws, 'plain');
+      await echo(hibernatable.ws, 'hibernatable');
+      const identity = await fetchJson(nodes[0].httpPort, '/identity?name=ws');
+      const leader = nodes.find((n) => n.nodeId === identity.body.nodeId);
+      const began = Date.now();
+      const stopping = leader.stop({ signal: 'SIGTERM', timeoutMs: 20_000 });
+      for (const [kind, socket] of [
+        ['plain', plain],
+        ['hibernatable', hibernatable],
+      ]) {
+        const close = await Promise.race([
+          socket.close,
+          sleep(5000).then(() => null),
+        ]);
+        assert(close !== null, `${kind}: the WebSocket did not close`);
+        assert.strictEqual(close.code, 1001, `${kind}: closed with ${close.code}`);
+        const took = close.at - began;
+        assert(took < 750, `${kind}: closed after ${took} ms`);
+      }
+      await stopping;
+    },
+    FILE
+  );
+});
 
 await runShard();

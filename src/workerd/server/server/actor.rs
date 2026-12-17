@@ -88,6 +88,27 @@ const EVICT_TIMEOUT: Duration = Duration::from_secs(30);
 /// referenced (a request tearing down).
 const EVICT_RETRY_DELAY: Duration = Duration::from_millis(1);
 
+/// Close code and reason for the WebSockets an object holds as its handoff begins.
+const DRAIN_CLOSE_CODE: u16 = 1001;
+const DRAIN_CLOSE_REASON: &str = "Durable Object is shutting down";
+
+/// Closes the hibernated WebSockets `manager` holds at the kj layer, with 1001: for an object
+/// with no live actor to take the drain event.
+async fn close_hibernated_for_handoff(manager: Option<KjRc<ffi::HibernationManager>>) {
+    let Some(manager) = manager else {
+        return;
+    };
+    if let Err(e) =
+        ffi::hibernation_manager_close_all_for_drain(&manager, DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON)
+            .await
+    {
+        tracing::warn!(
+            "closing hibernated WebSockets for handoff: {}",
+            crate::Error::from(e).description()
+        );
+    }
+}
+
 /// How often a handoff checks whether the object's requests ended.
 const HANDOFF_POLL: Duration = Duration::from_millis(10);
 /// How many objects a draining instance releases at once.
@@ -1348,6 +1369,14 @@ impl ActorContainer {
         Some(self.namespace.upgrade()?.factory.spawn(future))
     }
 
+    /// Spawns a background task the container keeps no handle to: it runs to its end even if the
+    /// container is dropped meanwhile. Nothing once its namespace is gone.
+    fn spawn_detached(&self, future: impl Future<Output = ()> + 'static) {
+        if let Some(ns) = self.namespace.upgrade() {
+            ns.factory.spawn_detached(future);
+        }
+    }
+
     fn cancel_on_broken(&self) {
         drop(self.on_broken_task.borrow_mut().take());
     }
@@ -1710,6 +1739,59 @@ impl ActorContainer {
         })
     }
 
+    /// Closes every WebSocket this object's actor and facets hold with 1001, as its handoff
+    /// begins: this instance is going away, and clients should reconnect where the object runs
+    /// next. A live actor closes hibernatable and accepted sockets through its normal event
+    /// path, so the close runs in the actor's context; an evicted or retiring one closes its
+    /// hibernated sockets at the kj layer.
+    fn close_websockets_for_handoff(self: &Rc<Self>) {
+        let facets: Vec<Rc<Self>> = self.facets.borrow().values().cloned().collect();
+        for facet in facets {
+            facet.close_websockets_for_handoff();
+        }
+        let actor = match &*self.actor.borrow() {
+            Some(actor) if self.retirement.borrow().is_none() => Some(Rc::clone(actor)),
+            _ => None,
+        };
+        if let Some(actor) = actor {
+            let mut metadata = ffi::new_request_metadata(KjMaybe::None, KjMaybe::None);
+            ffi::request_metadata_set_cause(metadata.as_mut(), true, Vec::new());
+            let client = Client(Rc::clone(self));
+            let fallback = Option::from(ffi::actor_hibernation_manager(&actor))
+                .or_else(|| self.manager.borrow().clone());
+            self.spawn_detached(async move {
+                let mut interface = match client.request_on(metadata, &actor) {
+                    Ok(interface) => interface,
+                    Err(e) => {
+                        tracing::warn!("closing WebSockets for handoff: {}", e.description());
+                        close_hibernated_for_handoff(fallback).await;
+                        return;
+                    }
+                };
+                let event = ffi::new_websocket_drain_event(DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON);
+                match ffi::worker_interface_custom_event(interface.as_mut(), event).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "closing WebSockets for handoff: {}",
+                            crate::Error::from(e).description()
+                        );
+                        drop(interface);
+                        close_hibernated_for_handoff(fallback).await;
+                    }
+                }
+            });
+            return;
+        }
+        let manager = self.manager.borrow().clone().or_else(|| {
+            self.actor
+                .borrow()
+                .as_ref()
+                .and_then(|actor| Option::from(ffi::actor_hibernation_manager(actor)))
+        });
+        self.spawn_detached(close_hibernated_for_handoff(manager));
+    }
+
     /// Hands a clustered root off as this instance drains, once `handoffs` marked it. Its
     /// requests in flight may finish until `in_flight`, and are cancelled then. The object then
     /// stops and, with one of the `slots`, its Docker container stops and its leadership is
@@ -1720,6 +1802,9 @@ impl ActorContainer {
         in_flight: Instant,
         slots: Rc<tokio::sync::Semaphore>,
     ) {
+        // The object's WebSockets close with 1001 now, not when the in-flight deadline aborts
+        // the actor.
+        self.close_websockets_for_handoff();
         // However the handoff ends, the requests waiting for it go on.
         let _done = HandedOff(&self);
         while self.tree_active() && Instant::now() < in_flight {

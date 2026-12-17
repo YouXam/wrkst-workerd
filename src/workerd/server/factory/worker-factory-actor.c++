@@ -5,9 +5,12 @@
 #include "worker-factory-impl.h"
 
 #include <workerd/api/actor-state.h>
+#include <workerd/api/web-socket.h>
+#include <workerd/io/features.h>
 #include <workerd/io/actor-cache.h>
 #include <workerd/io/actor-sqlite.h>
 #include <workerd/io/io-context.h>
+#include <workerd/rust/worker/bridge.h>
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/workerd-api.h>
 
@@ -845,6 +848,99 @@ kj::Promise<void> factory_stop_container(
     cleanups.add(entry.value->cleanup.addBranch());
   }
   return kj::joinPromises(cleanups.releaseAsArray());
+}
+
+namespace {
+
+// Custom event that closes every WebSocket a live actor holds — hibernatable and plain accepted
+// alike — through the api layer. It goes through the actor's normal event path because api-level
+// close requires the input gate and IncomingRequest machinery; a delivery failure propagates to
+// the caller, which closes hibernated sockets directly instead.
+class WebSocketDrainCustomEvent final: public WorkerInterface::CustomEvent {
+ public:
+  WebSocketDrainCustomEvent(uint16_t code, kj::String reason)
+      : code(code),
+        reason(kj::mv(reason)) {}
+
+  kj::Promise<Result> run(kj::Own<IoContext_IncomingRequest> incomingRequest,
+      kj::Maybe<kj::StringPtr> entrypointName,
+      kj::Maybe<Worker_VersionInfo> versionInfo,
+      Frankenvalue props,
+      kj::TaskSet& waitUntilTasks,
+      bool isDynamicDispatch) override {
+    auto& context = incomingRequest->getContext();
+    incomingRequest->delivered();
+    KJ_DEFER({ incomingRequest->drain(waitUntilTasks, kj::mv(incomingRequest)); });
+
+    co_await context.run([code = code, reason = reason.asPtr()](
+                             Worker::Lock& lock, IoContext& context) {
+      jsg::Lock& js = lock;
+      // The WHATWG validation in close() (pedantic_wpt) accepts only 1000 and 3000-4999 from
+      // the JS-facing API, so under that flag degrade 1001 to a normal closure.
+      int effectiveCode = FeatureFlags::get(js).getPedanticWpt() ? 1000 : code;
+      auto& actor = KJ_REQUIRE_NONNULL(context.getActor());
+      KJ_IF_SOME(manager, actor.getHibernationManager()) {
+        // Asking for every socket wakes the hibernated ones, which is fine: the actor is live,
+        // so they wake into a working isolate, and their close events dispatch normally when
+        // the peers echo the close.
+        for (auto& webSocket: manager->getWebSockets(js, kj::none)) {
+          js.tryCatch(
+              [&]() { webSocket->close(js, effectiveCode, jsg::USVString(kj::str(reason))); },
+              [](jsg::Value&& error) {
+            // A socket that cannot close (e.g. already errored) must not stop the sweep.
+          });
+        }
+      }
+      actor.drainCloseAcceptedWebSockets(js, effectiveCode, reason);
+    });
+
+    co_return Result{.outcome = EventOutcome::OK};
+  }
+
+  kj::Promise<Result> sendRpc(capnp::HttpOverCapnpFactory& httpOverCapnpFactory,
+      capnp::ByteStreamFactory& byteStreamFactory,
+      FrankenvalueHandler& frankenvalueHandler,
+      rpc::EventDispatcher::Client dispatcher) override {
+    KJ_UNIMPLEMENTED("the websocket drain event never leaves the process");
+  }
+
+  kj::Promise<Result> notSupported() override {
+    KJ_UNIMPLEMENTED("the websocket drain event never leaves the process");
+  }
+
+  uint16_t getType() override {
+    // Process-internal event type; only reaches RequestObserver metrics, never the wire.
+    return 200;
+  }
+
+  tracing::EventInfo getEventInfo() const override {
+    return tracing::CustomEventInfo();
+  }
+
+ private:
+  uint16_t code;
+  kj::String reason;
+};
+
+}  // namespace
+
+kj::Own<WorkerInterface::CustomEvent> new_websocket_drain_event(uint16_t code, ::rust::Str reason) {
+  return kj::heap<WebSocketDrainCustomEvent>(code, kj::str(reason));
+}
+
+kj::Promise<rust::worker::CustomEventResult> worker_interface_custom_event(
+    WorkerInterface& worker, kj::Own<WorkerInterface::CustomEvent> event) {
+  auto result = co_await worker.customEvent(kj::mv(event));
+  co_return rust::worker::CustomEventResult{.outcome = rust::worker::toRustOutcome(result.outcome)};
+}
+
+kj::Promise<void> hibernation_manager_close_all_for_drain(
+    const Worker::Actor::HibernationManager& manager, uint16_t code, ::rust::Str reason) {
+  auto reasonCopy = kj::str(reason);
+  // The bridge borrows the manager held by a `kj::Rc` as a const reference; closing sockets
+  // mutates the manager's collections.
+  auto& mutableManager = const_cast<Worker::Actor::HibernationManager&>(manager);
+  return mutableManager.closeAllForDrain(code, reasonCopy).attach(kj::mv(reasonCopy));
 }
 
 }  // namespace workerd::server

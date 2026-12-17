@@ -432,6 +432,14 @@ export class Filler extends DurableObject {
 }
 
 export class Counter extends DurableObject {
+  webSocketMessage(ws, message) {
+    ws.send(message);
+  }
+
+  webSocketClose(ws, code, reason, wasClean) {
+    ws.close(code, reason);
+  }
+
   constructor(state, env) {
     super(state, env);
     this.state = state;
@@ -460,6 +468,17 @@ export class Counter extends DurableObject {
     if (url.pathname === '/log') {
       console.log(`log from ${idHex}`);
       return Response.json({ id: idHex });
+    }
+    if (url.pathname === '/ws') {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      if (url.searchParams.get('kind') === 'hibernatable') {
+        this.state.acceptWebSocket(server);
+      } else {
+        server.accept();
+        server.addEventListener('message', (event) => server.send(event.data));
+      }
+      return new Response(null, { status: 101, webSocket: client });
     }
     if (url.pathname === '/increment') {
       let count = (await this.state.storage.get('count')) ?? 0;
