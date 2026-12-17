@@ -219,62 +219,154 @@ pub fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// MD5's per-round shift and sine constants (RFC 1321).
+#[rustfmt::skip]
+const MD5_S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+#[rustfmt::skip]
+const MD5_K: [u32; 64] = [
+    0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+    0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+    0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+    0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+    0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+    0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+    0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+    0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+    0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+    0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+    0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+    0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+    0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+    0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+    0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+    0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+];
+
+/// One 64-byte block of MD5 into the running state `h`.
+#[expect(clippy::many_single_char_names, reason = "the RFC's names")]
+fn md5_block(h: &mut [u32; 4], block: &[u8; 64]) {
+    let word = |g: usize| {
+        u32::from_le_bytes([
+            block[4 * g],
+            block[4 * g + 1],
+            block[4 * g + 2],
+            block[4 * g + 3],
+        ])
+    };
+    let [mut a, mut b, mut c, mut d] = *h;
+    for (i, k) in MD5_K.iter().enumerate() {
+        let (f, g) = match i / 16 {
+            0 => ((b & c) | (!b & d), i),
+            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+            2 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | !d), (7 * i) % 16),
+        };
+        let f = f.wrapping_add(a).wrapping_add(*k).wrapping_add(word(g));
+        (a, d, c) = (d, c, b);
+        b = b.wrapping_add(f.rotate_left(MD5_S[i / 16 * 4 + i % 4]));
+    }
+    for (h, v) in h.iter_mut().zip([a, b, c, d]) {
+        *h = h.wrapping_add(v);
+    }
+}
+
+/// MD5 (RFC 1321) over bytes supplied in pieces: S3's `ETag` of a large
+/// upload, computed as it streams to disk rather than over a copy in memory.
+pub struct Md5 {
+    h: [u32; 4],
+    block: [u8; 64],
+    filled: usize,
+    len: u64,
+}
+
+impl Default for Md5 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Md5 {
+    pub fn new() -> Self {
+        Self {
+            h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            block: [0; 64],
+            filled: 0,
+            len: 0,
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        self.push(data);
+    }
+
+    fn push(&mut self, mut data: &[u8]) {
+        if self.filled > 0 {
+            let take = (64 - self.filled).min(data.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled < 64 {
+                return;
+            }
+            let block = self.block;
+            md5_block(&mut self.h, &block);
+            self.filled = 0;
+        }
+        while data.len() >= 64 {
+            let mut block = [0; 64];
+            block.copy_from_slice(&data[..64]);
+            md5_block(&mut self.h, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.filled = data.len();
+        }
+    }
+
+    pub fn finish(mut self) -> [u8; 16] {
+        let bits = self.len.wrapping_mul(8);
+        self.push(&[0x80]);
+        let zeros = [0u8; 64];
+        while self.filled != 56 {
+            let n = if self.filled < 56 {
+                56 - self.filled
+            } else {
+                64 - self.filled + 56
+            };
+            self.push(&zeros[..n]);
+        }
+        self.push(&bits.to_le_bytes());
+        let mut out = [0; 16];
+        for (out, h) in out.chunks_mut(4).zip(self.h) {
+            out.copy_from_slice(&h.to_le_bytes());
+        }
+        out
+    }
+}
+
 /// MD5 (RFC 1321): S3's `ETag` of an object written in one request, and of
 /// each part of a multipart one.
-#[expect(clippy::many_single_char_names, reason = "the RFC's names")]
 pub fn md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    #[rustfmt::skip]
-    const K: [u32; 64] = [
-        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a,
-        0xa830_4613, 0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
-        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340,
-        0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
-        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed, 0xa9e3_e905, 0xfcef_a3f8,
-        0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
-        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa,
-        0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
-        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92,
-        0xffef_f47d, 0x8584_5dd1, 0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
-        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
-    ];
-    let mut message = data.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend((data.len() as u64).wrapping_mul(8).to_le_bytes());
-    let mut h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in message.chunks(64) {
-        let word = |g: usize| {
-            u32::from_le_bytes([
-                block[4 * g],
-                block[4 * g + 1],
-                block[4 * g + 2],
-                block[4 * g + 3],
-            ])
-        };
-        let [mut a, mut b, mut c, mut d] = h;
-        for (i, k) in K.iter().enumerate() {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let f = f.wrapping_add(a).wrapping_add(*k).wrapping_add(word(g));
-            (a, d, c) = (d, c, b);
-            b = b.wrapping_add(f.rotate_left(S[i / 16 * 4 + i % 4]));
-        }
-        for (h, v) in h.iter_mut().zip([a, b, c, d]) {
-            *h = h.wrapping_add(v);
-        }
-    }
-    let mut out = [0; 16];
-    for (out, h) in out.chunks_mut(4).zip(h) {
-        out.copy_from_slice(&h.to_le_bytes());
-    }
-    out
+    let mut md5 = Md5::new();
+    md5.update(data);
+    md5.finish()
+}
+
+/// Runs `f` on the blocking pool, so its disk I/O does not hold the event
+/// loop. Without a tokio runtime (the tests' single-threaded executors), it
+/// runs inline.
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return f();
+    };
+    handle
+        .spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Replica(format!("blocking task: {e}")))?
 }
 
 pub fn unhex(text: &str) -> Option<Vec<u8>> {

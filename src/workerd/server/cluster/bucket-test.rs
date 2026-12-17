@@ -37,6 +37,17 @@ fn md5_vectors() {
 }
 
 #[test]
+fn md5_of_pieces_matches_one_shot() {
+    let data: Vec<u8> = (0..1000).map(|i| (i * 7 % 256) as u8).collect();
+    for split in [0, 1, 55, 56, 63, 64, 65, 500, 1000] {
+        let mut md5 = crate::Md5::new();
+        md5.update(&data[..split]);
+        md5.update(&data[split..]);
+        assert_eq!(md5.finish(), crate::md5(&data), "split at {split}");
+    }
+}
+
+#[test]
 fn ranges() {
     let from = |offset, length| Range::From { offset, length };
     assert_eq!(from(2, Some(3)).header(), "bytes=2-4");

@@ -156,6 +156,7 @@ const services :List(Workerd.Service) = [
       compatibilityFlags = ["nodejs_compat", "allow_irrevocable_stub_storage"],
       bindings = [
         ( name = "COUNTER", durableObjectNamespace = "Counter" ),
+        ( name = "FILLER", durableObjectNamespace = "Filler" ),
         ( name = "NODE_ID", fromEnvironment = "NODE_ID" ),
         ( name = "ON_HIBERNATE", service = "on-hibernate" ),
         ( name = "KV",
@@ -169,6 +170,7 @@ const services :List(Workerd.Service) = [
       ],
       durableObjectNamespaces = [
         ( className = "Counter", uniqueKey = "counter-test-namespace" ),
+        ( className = "Filler", uniqueKey = "filler-test-namespace", enableSql = true ),
       ],
       durableObjectStorage = ( localDisk = "local" ),
     )

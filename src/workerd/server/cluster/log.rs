@@ -786,7 +786,7 @@ pub async fn restore(
         .try_collect::<()>()
         .await?;
     let lanes = spool.join("lanes");
-    let restored = crate::leader::blocking(move || {
+    let restored = crate::blocking(move || {
         let mut replay = Replay::new(&lanes)?;
         for (f, path) in &files {
             replay.apply(f, path)?;

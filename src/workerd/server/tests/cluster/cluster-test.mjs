@@ -223,6 +223,7 @@ const COSTS = new Map([
   ],
   ['cluster: a request that reached a draining leader is not replayed', 3],
   ['cluster: a node serves beside deployments it cannot serve', 3],
+  ['cluster: a file:// bucket keeps serving while it takes a large DO over', 8],
 ]);
 
 // Runs this shard's share of the tests, in the order they were declared.
@@ -5048,5 +5049,92 @@ test('cluster: a router says which Worker it has not loaded', async () => {
     { configName: 'router' }
   );
 });
+
+// A file:// bucket's reads and writes run off the event loop: taking a Durable Object with 16 MiB
+// of storage over moves its state through the bucket, and another object of the same instance
+// answers throughout. The bound is far above the ms scale of an answered request and below the
+// stall a store that read and wrote the snapshot on the loop (about 700 ms here) shows.
+test('cluster: a file:// bucket keeps serving while it takes a large DO over', async () => {
+  const mb = 16;
+  const root = await mkdtemp(join(tmpdir(), 'workerd-big-do-'));
+  const bucket = await FileBucket.fresh(root);
+  const disk = join(root, 'disk');
+  await mkdir(disk);
+  const advertise = '--cluster-advertise=127.0.0.1:47300';
+  const start = async (nodeId) => {
+    const node = new ClusterNode({
+      binary: env.WORKERD_BINARY,
+      config: env.WD_TEST_CONFIG,
+      configName: 'file',
+      localPath: disk,
+      s3Port: 0,
+      nodeId,
+      extraArgs: [advertise],
+      env: bucket.env,
+    });
+    await node.start();
+    return node;
+  };
+  const nodes = [];
+  try {
+    const first = await start('first');
+    nodes.push(first);
+    for (let done = 0; done < mb; done += 10) {
+      const fill = await fetchJson(
+        first.httpPort,
+        `/filler/fill?name=big&chunks=${Math.min(10, mb - done)}`,
+        { timeoutMs: 60_000 }
+      );
+      assert.strictEqual(fill.status, 200, JSON.stringify(fill.body));
+    }
+    // Another object of the same instance, warmed so the pings pay no claim.
+    const warm = await fetchJson(first.httpPort, '/filler/ping?name=small');
+    assert.strictEqual(warm.status, 200, JSON.stringify(warm.body));
+    await first.stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+    const second = await start('second');
+    nodes.push(second);
+    const latencies = [];
+    let pinging = true;
+    const pinger = (async () => {
+      while (pinging) {
+        const t = Date.now();
+        try {
+          const res = await fetchJson(
+            second.httpPort,
+            '/filler/ping?name=small',
+            { timeoutMs: 10_000 }
+          );
+          if (res.status === 200) latencies.push(Date.now() - t);
+        } catch {}
+        await sleep(5);
+      }
+    })();
+    let count;
+    try {
+      await sleep(200);
+      count = await fetchJson(second.httpPort, '/filler/count?name=big', {
+        timeoutMs: 60_000,
+      });
+    } finally {
+      pinging = false;
+      await pinger;
+    }
+    assert.strictEqual(count.status, 200, JSON.stringify(count.body));
+    assert.strictEqual(count.body.bytes, mb * (1 << 20));
+    const max = Math.max(...latencies);
+    assert(
+      latencies.length > 10 && max < 300,
+      `pings while the big DO was taken over: ${latencies.length} answered, max ${max} ms`
+    );
+  } finally {
+    await Promise.all(
+      nodes.map((node) =>
+        node.stop({ signal: 'SIGKILL', timeoutMs: 5000 }).catch(() => {})
+      )
+    );
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 
 await runShard();

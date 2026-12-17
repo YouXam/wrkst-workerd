@@ -156,6 +156,12 @@ export default {
       return kv(url, env.KV);
     }
     if (url.pathname.startsWith('/r2/')) return r2(url, env.R2);
+    if (url.pathname.startsWith('/filler/')) {
+      const name = url.searchParams.get('name') ?? 'default';
+      const stub = env.FILLER.get(env.FILLER.idFromName(name));
+      const path = url.pathname.slice('/filler'.length);
+      return stub.fetch(`http://do${path}${url.search}`);
+    }
 
     // The DO name to act on is given via the `name` query parameter (defaults
     // to "default"). All instances using the same name will route to the same
@@ -371,6 +377,57 @@ export class Tally extends DurableObject {
     } else {
       await tally(this.ctx, name).remove(rest);
     }
+  }
+}
+
+// A Durable Object with SQLite storage, for making one whose state is large:
+// taking one over or handing it off moves its snapshot through the bucket.
+//   /fill?chunks=N&size=S  Adds N rows of S random bytes (default one of 1 MiB).
+//   /count                 Returns the rows' count and total bytes.
+//   /ping                  Answers at once, without touching storage.
+export class Filler extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const nodeId = this.env.NODE_ID ?? '<unknown>';
+    if (url.pathname === '/ping') {
+      return Response.json({ ok: true, nodeId });
+    }
+    if (url.pathname === '/fill') {
+      const chunks = Number(url.searchParams.get('chunks') ?? 1);
+      const size = Number(url.searchParams.get('size') ?? 1 << 20);
+      const sql = this.state.storage.sql;
+      sql.exec(
+        'CREATE TABLE IF NOT EXISTS big (id INTEGER PRIMARY KEY, data BLOB)'
+      );
+      // One commit for the request's rows: each commit of a large row lands in the bucket.
+      this.state.storage.transactionSync(() => {
+        for (let i = 0; i < chunks; i++) {
+          const bytes = new Uint8Array(size);
+          for (let off = 0; off < size; off += 65536) {
+            crypto.getRandomValues(
+              bytes.subarray(off, Math.min(off + 65536, size))
+            );
+          }
+          sql.exec('INSERT INTO big (data) VALUES (?)', bytes);
+        }
+      });
+      return Response.json({ ok: true, nodeId });
+    }
+    if (url.pathname === '/count') {
+      const [row] = [
+        ...this.state.storage.sql.exec(
+          'SELECT COUNT(*) AS rows, COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM big'
+        ),
+      ];
+      return Response.json({ rows: row.rows, bytes: row.bytes, nodeId });
+    }
+    return new Response('Not found', { status: 404 });
   }
 }
 

@@ -232,8 +232,9 @@ struct ClusterConfig {
   # `file:///<absolute directory>` for a directory on this machine's disks, made if missing. A
   # `file://` bucket is for development and tests, and for a cluster of one machine: it is the
   # `bucket` service's local store (`src/workerd/server/cluster/local.rs`), with S3's semantics
-  # kept by one lock file that serializes the instances' conditional writes. Its calls write to
-  # the disk synchronously, so a large one holds the instance's event loop while it lands. Give the
+  # kept by one lock file that serializes the instances' conditional writes. Its reads and
+  # writes run on the blocking pool and stream a block at a time, so a large object does not hold
+  # the instance's event loop or memory. Give the
   # bucket a lifecycle rule that aborts incomplete multipart uploads: a `bucket` service's upload
   # that is never completed or aborted, such as an R2 put cut off mid-stream, otherwise keeps its
   # parts, and their storage, forever.

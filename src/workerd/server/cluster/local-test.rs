@@ -189,3 +189,37 @@ fn an_abandoned_upload_is_swept_when_a_store_opens() {
         assert!(bucket.parts("k", &live).await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn a_file_streams_through_the_store() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let bucket = local(&dir, MIN_PART);
+        let source = dir.join("source");
+        let dest = dir.join("dest");
+        // Sizes around the copy and read blocks, and the MD5 block.
+        for size in [0usize, 1, 55, 64, 64 << 10, (64 << 10) + 1, 1 << 20] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+            std::fs::write(&source, &bytes).unwrap();
+            bucket.put_file("k", &source, &[]).await.unwrap();
+            let head = bucket.head("k").await.unwrap().unwrap();
+            assert_eq!(head.size, size as u64);
+            assert_eq!(head.etag, hex(&md5(&bytes)));
+            assert_eq!(bucket.get("k").await.unwrap().unwrap().0, bytes);
+            assert!(bucket.get_file("k", &dest).await.unwrap());
+            assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+            let mut stream = bucket.read("k", None).await.unwrap().unwrap().1;
+            let mut streamed = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                streamed.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(streamed, bytes);
+        }
+        let count = |d: &str| std::fs::read_dir(dir.join(d)).unwrap().count();
+        assert_eq!((count("blobs"), count("tmp")), (1, 0));
+    });
+}

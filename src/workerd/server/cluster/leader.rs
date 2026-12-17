@@ -230,7 +230,8 @@ impl Leaders {
             self.retiring.borrow_mut().remove(&key);
             self.dormant.borrow_mut().remove(&key);
             layout.clear()?;
-            remove_dir(&cache_root(path))?;
+            let cache = cache_root(path);
+            crate::blocking(move || remove_dir(&cache)).await?;
             if let Some(recover) = recover {
                 // Nothing in the bucket: an object that committed nothing.
                 let log = self.client(ns, actor);
@@ -240,7 +241,8 @@ impl Leaders {
                     databases = place(layout, lanes)?;
                     Ok(end)
                 });
-                remove_dir(&spool)?;
+                let spool_removed = spool.clone();
+                crate::blocking(move || remove_dir(&spool_removed)).await?;
                 let end = placed?;
                 tracing::info!(
                     "cluster: {ns}/{actor} epoch {} recovers {recover}: bucket up to {end}, \
@@ -259,7 +261,7 @@ impl Leaders {
             (None, Vec::new())
         } else {
             let (databases, cache) = (databases.clone(), cache.clone());
-            blocking(move || crate::log::snapshot_file(&databases, &cache, session)).await?
+            crate::blocking(move || crate::log::snapshot_file(&databases, &cache, session)).await?
         };
         let cursor = Cursor {
             session,
@@ -379,12 +381,16 @@ impl Leaders {
     /// Upload everything captured, and acknowledge it if leader.json still
     /// names the epoch after the upload.
     async fn push(&self, leadership: &Leadership, slot: &Slot) -> Result<()> {
-        let (ns, actor, epoch, round, staged, replica) = {
+        let (ns, actor, epoch, round, batch, replica) = {
             let guard = slot.object.lock().await;
             let round = slot.capture.borrow().last()?;
-            let staged = stage(&slot.capture.borrow(), guard.tiered, round)?;
+            let batch = outstanding(&slot.capture.borrow(), guard.tiered, round)?;
             let (ns, actor) = (guard.ns.clone(), guard.actor.clone());
-            (ns, actor, guard.epoch, round, staged, guard.replica.clone())
+            (ns, actor, guard.epoch, round, batch, guard.replica.clone())
+        };
+        let staged = match batch {
+            Some(batch) => Some(stage(batch).await?),
+            None => None,
         };
         let file = put(&replica, round, staged).await?;
         if leadership.current_epoch(&ns, &actor).await? != Some(epoch) {
@@ -455,16 +461,22 @@ impl Leaders {
 
     /// Upload what the bucket lacks for one object.
     async fn tier_one(&self, object: &Slot) {
-        let guard = object.object.lock().await;
-        let Ok(through) = object.capture.borrow().last() else {
+        let (through, batch, replica) = {
+            let guard = object.object.lock().await;
+            let Ok(through) = object.capture.borrow().last() else {
+                return;
+            };
+            let Ok(batch) = outstanding(&object.capture.borrow(), guard.tiered, through) else {
+                return;
+            };
+            (through, batch, guard.replica.clone())
+        };
+        let Some(batch) = batch else {
             return;
         };
-        let staged = stage(&object.capture.borrow(), guard.tiered, through);
-        let Ok(Some(staged)) = staged else {
+        let Ok(staged) = stage(batch).await else {
             return;
         };
-        let replica = guard.replica.clone();
-        drop(guard);
         let Ok(file) = put(&replica, through, Some(staged)).await else {
             return;
         };
@@ -668,13 +680,22 @@ impl Leaders {
     }
 }
 
-/// The capture's frames from `from` up to `to`, merged into one batch.
-fn stage(capture: &Capture, from: Sequence, to: Sequence) -> Result<Option<Vec<u8>>> {
+/// The capture's raw frames from `from` up to `to`, if any: the input of
+/// `stage`.
+fn outstanding(capture: &Capture, from: Sequence, to: Sequence) -> Result<Option<Vec<u8>>> {
     if to <= from {
         return Ok(None);
     }
-    let batch = crate::log::merge(&capture.batch(from, to)?)?;
-    Ok(Some(crate::log::compress(&batch)?))
+    Ok(Some(capture.batch(from, to)?))
+}
+
+/// `batch`'s frames merged into one and compressed, on the blocking pool.
+async fn stage(batch: Vec<u8>) -> Result<Vec<u8>> {
+    crate::blocking(move || {
+        let merged = crate::log::merge(&batch)?;
+        crate::log::compress(&merged)
+    })
+    .await
 }
 
 /// `plan`'s files replayed into this node's copy of a snapshot, on the
@@ -690,7 +711,7 @@ async fn merged(replica: &Replica, plan: &[File]) -> Result<File> {
     }
     let files: Vec<_> = plan.iter().copied().zip(paths).collect();
     let cache = replica.cache.clone();
-    blocking(move || crate::log::compact(&files, &cache)).await
+    crate::blocking(move || crate::log::compact(&files, &cache)).await
 }
 
 /// Writes a copy whole and renames it into place, so a reader never sees
@@ -709,18 +730,6 @@ fn tmp_path(path: &Path) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{n}.tmp"));
     tmp.into()
-}
-
-pub async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    // Tests run on one thread, the simulation outside tokio.
-    if cfg!(test) {
-        return f();
-    }
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::Replica(format!("blocking task: {e}")))?
 }
 
 /// Where an epoch's session is: the bucket, and this node's copy of it.
@@ -803,7 +812,7 @@ async fn put(replica: &Replica, to: Sequence, staged: Option<Vec<u8>>) -> Result
         size: bytes.len() as u64,
     };
     let path = replica.cache.join(file.name());
-    blocking(move || Ok(keep(&path, &bytes)?)).await?;
+    crate::blocking(move || Ok(keep(&path, &bytes)?)).await?;
     upload(replica, file).await.map(Some)
 }
 

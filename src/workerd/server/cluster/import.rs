@@ -222,7 +222,7 @@ pub async fn object(
     }
     let scratch = Scratch::new(&object.key)?;
     let staging = scratch.directory.clone();
-    let staged = crate::leader::blocking(move || {
+    let staged = crate::blocking(move || {
         for (_, path) in &object.databases {
             settle(path).map_err(Error::Import)?;
         }

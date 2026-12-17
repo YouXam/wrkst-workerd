@@ -24,17 +24,23 @@
 //! A call that reads before it writes (a guarded write, a delete, a part)
 //! holds `lock` meanwhile, so it is atomic across processes. A read that
 //! finds a blob gone, its object rewritten meanwhile, reads the object again.
-//! Disk I/O is synchronous, as in the `disk` service, and a large write holds
-//! the loop while it lands. That suits `workerd serve` and tests; a
-//! production store is the cluster's bucket.
+//! Disk I/O runs on the blocking pool, so a large write or read does not hold
+//! the event loop; a body is copied a block at a time rather than through
+//! memory, and calls of this process serialize on a mutex beside the file
+//! lock (a flock on one open file does not exclude another thread of this
+//! process). That suits `workerd serve` and tests; a production store is the
+//! cluster's bucket.
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::io::Seek;
+use std::io::Write;
 use std::ops::Bound;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -46,6 +52,7 @@ use super::Entry;
 use super::Error;
 use super::Guard;
 use super::Headers;
+use super::Md5;
 use super::Object;
 use super::Page;
 use super::Payload;
@@ -54,12 +61,10 @@ use super::Result;
 use super::Store;
 use super::Version;
 use super::Written;
+use super::blocking;
 use super::hex;
 use super::md5;
 use super::refused;
-
-/// The chunks a read streams a body in.
-const CHUNK: usize = 64 << 10;
 
 /// An upload no part has reached for this long is abandoned.
 const STALE: std::time::Duration = std::time::Duration::from_hours(24);
@@ -84,12 +89,30 @@ struct Upload {
     parts: BTreeMap<u32, Part>,
 }
 
+/// The object files a read's body streams: each opened and seeked, and how
+/// many bytes of it are left.
+type Blobs = Vec<(std::fs::File, u64)>;
+
+/// The blocks a copy or a body stream moves at a time.
+const BLOCK: usize = 64 << 10;
+
+/// The blocks a body stream reads before its reader takes one.
+const AHEAD: usize = 4;
+
+#[derive(Clone)]
 pub struct Local {
     root: PathBuf,
     /// The least size of a part but the last, at completion.
     min_part: u64,
+    lock: Arc<LocalLock>,
+}
+
+struct LocalLock {
+    /// Serializes calls of this process: a `flock` is held on the open file
+    /// description, which the store's calls share.
+    process: Mutex<()>,
     /// Locked around each read-then-write, against other processes.
-    lock: std::fs::File,
+    file: std::fs::File,
 }
 
 fn random() -> String {
@@ -114,13 +137,6 @@ fn metadata_of(json: &Json) -> Vec<(String, String)> {
 
 fn text(json: &Json, name: &str) -> String {
     json[name].as_str().unwrap_or_default().to_owned()
-}
-
-fn bytes(body: Payload) -> Result<Bytes> {
-    Ok(match body {
-        Payload::Bytes(bytes) => bytes,
-        Payload::File(path) => std::fs::read(path)?.into(),
-    })
 }
 
 impl Meta {
@@ -182,7 +198,10 @@ impl Local {
         let store = Self {
             root: root.to_owned(),
             min_part,
-            lock: std::fs::File::create(root.join("lock"))?,
+            lock: Arc::new(LocalLock {
+                process: Mutex::new(()),
+                file: std::fs::File::create(root.join("lock"))?,
+            }),
         };
         store.sweep()?;
         Ok(store)
@@ -214,12 +233,18 @@ impl Local {
         })
     }
 
-    /// `f`, with no other process's between its reads and its writes. `f`
-    /// never awaits, so no other call of this process's comes between either.
+    /// `f`, with no other call's between its reads and its writes: of this
+    /// process (on the blocking pool, calls run side by side), or another
+    /// process's. `f` never awaits.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.lock.lock()?;
+        let _process = self
+            .lock
+            .process
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.lock.file.lock()?;
         let out = f();
-        self.lock.unlock()?;
+        self.lock.file.unlock()?;
         out
     }
 
@@ -269,6 +294,41 @@ impl Local {
         let id = random();
         self.save("blobs", &id, body)?;
         Ok(id)
+    }
+
+    /// Copies the file `from` to a new blob, answering its ID, its MD5 and
+    /// its size, a block at a time.
+    fn put_blob_file(&self, from: &Path) -> Result<(String, [u8; 16], u64)> {
+        let id = random();
+        let temp = self.path("tmp", &random());
+        let copied = (|| -> std::io::Result<([u8; 16], u64)> {
+            let mut source = std::fs::File::open(from)?;
+            let mut out = std::fs::File::create(&temp)?;
+            let mut md5 = Md5::new();
+            let mut buf = vec![0; BLOCK];
+            let mut size = 0;
+            loop {
+                let n = match source.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                md5.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                size += n as u64;
+            }
+            drop(out);
+            std::fs::rename(&temp, self.path("blobs", &id))?;
+            Ok((md5.finish(), size))
+        })();
+        match copied {
+            Ok((digest, size)) => Ok((id, digest, size)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                Err(e.into())
+            }
+        }
     }
 
     fn drop_blob(&self, id: &str) {
@@ -333,7 +393,22 @@ impl Local {
 
     /// The object `key` and its bytes in `range`, the blobs opened now, so a
     /// write that replaces the object meanwhile doesn't change what they hold.
-    fn snapshot(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Body)>> {
+    /// A blob gone is most likely an object rewritten since its file was
+    /// read; reading it again finds the new one.
+    fn snapshot(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Blobs)>> {
+        let gone = |r: &Result<_>| matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound);
+        let mut read = self.open_blobs(key, range);
+        for _ in 0..2 {
+            if !gone(&read) {
+                break;
+            }
+            read = self.open_blobs(key, range);
+        }
+        read
+    }
+
+    /// Opens the blobs of `key` in `range`: one try of `snapshot`.
+    fn open_blobs(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Blobs)>> {
         let Some(Meta {
             mut object, blobs, ..
         }) = self.meta(key)?
@@ -357,125 +432,41 @@ impl Local {
             }
             at += size;
         }
-        Ok(Some((object, chunks(files))))
+        Ok(Some((object, files)))
     }
 
-    fn save_upload(&self, id: &str, upload: &Upload) -> Result<()> {
-        self.save("uploads", id, upload.to_json().to_string().as_bytes())
-    }
-
-    /// Drops upload `id` and its parts.
-    fn forget(&self, id: &str, upload: &Upload) {
-        for (_, _, blob) in upload.parts.values() {
-            self.drop_blob(blob);
-        }
-        let _ = std::fs::remove_file(self.path("uploads", id));
-    }
-}
-
-/// The chunks of each file's bytes, from where it is, in turn.
-fn chunks(files: Vec<(std::fs::File, u64)>) -> Body {
-    let read = |mut files: VecDeque<_>| async move {
-        let (file, left): &mut (std::fs::File, u64) = files.front_mut()?;
-        let n = usize::try_from(*left).map_or(CHUNK, |n| n.min(CHUNK));
-        let mut chunk = vec![0; n];
-        if let Err(e) = file.read_exact(&mut chunk) {
-            // An error ends the body.
-            return Some((Err(Error::Io(e)), VecDeque::new()));
-        }
-        *left -= n as u64;
-        if *left == 0 {
-            files.pop_front();
-        }
-        Some((Ok(Bytes::from(chunk)), files))
-    };
-    futures::stream::unfold(files.into_iter().collect(), read).boxed_local()
-}
-
-fn new_object(size: u64, etag: String, headers: &Headers, metadata: &[(String, String)]) -> Object {
-    Object {
-        size,
-        version: Version::new(String::new()),
-        etag,
-        modified_ms: 0,
-        headers: headers.clone(),
-        metadata: metadata.to_vec(),
-        range: None,
-    }
-}
-
-#[async_trait::async_trait(?Send)]
-impl Store for Local {
-    async fn get(&self, key: &str, to: Option<&Path>) -> Result<Option<(Vec<u8>, Version)>> {
-        let Some((object, body)) = self.read(key, None).await? else {
-            return Ok(None);
-        };
-        let body: Vec<Bytes> = body
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<_>>()?;
-        let mut body = body.concat();
-        if let Some(to) = to {
-            std::fs::write(to, std::mem::take(&mut body))?;
-        }
-        Ok(Some((body, object.version)))
-    }
-
-    async fn put(
+    /// `write` on the blocking pool: hashes and copies the body to a new blob,
+    /// then commits it under the lock.
+    fn write_sync(
         &self,
         key: &str,
         body: Payload,
-        guard: Option<Guard>,
-        metadata: &[(&str, String)],
-    ) -> Result<Option<Version>> {
-        let metadata: Vec<_> = metadata
-            .iter()
-            .map(|(n, v)| ((*n).to_owned(), v.clone()))
-            .collect();
-        let written = self
-            .write(key, body, guard, &Headers::default(), &metadata)
-            .await?;
-        Ok(written.and_then(|w| w.version))
-    }
-
-    async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
-        Ok(self
-            .page(prefix, None, None, usize::MAX, None)
-            .await?
-            .entries)
-    }
-
-    async fn delete(&self, key: &str) -> Result<()> {
-        self.locked(|| {
-            if let Some(meta) = self.meta(key)? {
-                std::fs::remove_file(self.path("objects", &Self::object_file(key)))?;
-                self.drop_blobs(&meta.blobs);
+        guard: Option<&Guard>,
+        headers: &Headers,
+        metadata: &[(String, String)],
+    ) -> Result<Option<Written>> {
+        let (blob, etag, size) = match body {
+            Payload::Bytes(bytes) => {
+                let id = self.put_blob(&bytes)?;
+                (id, hex(&md5(&bytes)), bytes.len() as u64)
             }
-            Ok(())
-        })
-    }
-
-    async fn head(&self, key: &str) -> Result<Option<Object>> {
-        Ok(self.meta(key)?.map(|meta| meta.object))
-    }
-
-    async fn read(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Body)>> {
-        // A blob gone is most likely an object rewritten since its file was
-        // read; reading it again finds the new one.
-        let gone = |r: &Result<_>| matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound);
-        let mut read = self.snapshot(key, range);
-        for _ in 0..2 {
-            if !gone(&read) {
-                break;
+            Payload::File(path) => {
+                let (id, digest, size) = self.put_blob_file(&path)?;
+                (id, hex(&digest), size)
             }
-            read = self.snapshot(key, range);
-        }
-        read
+        };
+        let blobs = vec![(blob, size)];
+        let object = new_object(size, etag, headers, metadata);
+        let stored = self.locked(|| self.commit(key, object, blobs, guard))?;
+        Ok(stored.map(|o| Written {
+            version: Some(o.version),
+            etag: o.etag,
+            modified_ms: Some(o.modified_ms),
+        }))
     }
 
-    /// A token is the last key or common prefix of its page.
-    async fn page(
+    /// `page` on the blocking pool.
+    fn page_sync(
         &self,
         prefix: &str,
         start_after: Option<&str>,
@@ -525,6 +516,186 @@ impl Store for Local {
         Ok(page)
     }
 
+    fn save_upload(&self, id: &str, upload: &Upload) -> Result<()> {
+        self.save("uploads", id, upload.to_json().to_string().as_bytes())
+    }
+
+    /// Drops upload `id` and its parts.
+    fn forget(&self, id: &str, upload: &Upload) {
+        for (_, _, blob) in upload.parts.values() {
+            self.drop_blob(blob);
+        }
+        let _ = std::fs::remove_file(self.path("uploads", id));
+    }
+}
+
+/// The next block of `files`' bytes, from where each is; `None` at their
+/// end. An error empties `files`: it ends the body.
+fn next_chunk(files: &mut VecDeque<(std::fs::File, u64)>) -> Option<Result<Bytes>> {
+    let (file, left) = files.front_mut()?;
+    let n = usize::try_from(*left).map_or(BLOCK, |n| n.min(BLOCK));
+    let mut chunk = vec![0; n];
+    if let Err(e) = file.read_exact(&mut chunk) {
+        files.clear();
+        return Some(Err(Error::Io(e)));
+    }
+    *left -= n as u64;
+    if *left == 0 {
+        files.pop_front();
+    }
+    Some(Ok(Bytes::from(chunk)))
+}
+
+/// The chunks of each file's bytes, from where it is, in turn. With a
+/// runtime, a blocking task reads them, so the disk does not hold the event
+/// loop; without one (the single-threaded tests), the body reads in its poll.
+fn chunks(files: Blobs) -> Body {
+    if tokio::runtime::Handle::try_current().is_err() {
+        let read = |mut files: VecDeque<_>| async move {
+            next_chunk(&mut files).map(|chunk| (chunk, files))
+        };
+        return futures::stream::unfold(files.into_iter().collect(), read).boxed_local();
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes>>(AHEAD);
+    tokio::task::spawn_blocking(move || {
+        let mut files: VecDeque<_> = files.into();
+        while let Some(chunk) = next_chunk(&mut files) {
+            let failed = chunk.is_err();
+            if sender.blocking_send(chunk).is_err() || failed {
+                return;
+            }
+        }
+    });
+    futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    })
+    .boxed_local()
+}
+
+/// Writes `files`' bytes, from where each is, into `out`.
+fn copy_files(files: Blobs, out: &mut impl Write) -> Result<()> {
+    let mut buf = vec![0; BLOCK];
+    for (mut file, mut left) in files {
+        while left > 0 {
+            let n = usize::try_from(left).map_or(BLOCK, |n| n.min(BLOCK));
+            file.read_exact(&mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+    }
+    Ok(())
+}
+
+fn new_object(size: u64, etag: String, headers: &Headers, metadata: &[(String, String)]) -> Object {
+    Object {
+        size,
+        version: Version::new(String::new()),
+        etag,
+        modified_ms: 0,
+        headers: headers.clone(),
+        metadata: metadata.to_vec(),
+        range: None,
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl Store for Local {
+    async fn get(&self, key: &str, to: Option<&Path>) -> Result<Option<(Vec<u8>, Version)>> {
+        let (me, key, to) = (self.clone(), key.to_owned(), to.map(Path::to_owned));
+        blocking(move || {
+            let Some((object, files)) = me.snapshot(&key, None)? else {
+                return Ok(None);
+            };
+            let body = if let Some(to) = to {
+                let mut out = std::fs::File::create(to)?;
+                copy_files(files, &mut out)?;
+                Vec::new()
+            } else {
+                let mut body = Vec::new();
+                copy_files(files, &mut body)?;
+                body
+            };
+            Ok(Some((body, object.version)))
+        })
+        .await
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        body: Payload,
+        guard: Option<Guard>,
+        metadata: &[(&str, String)],
+    ) -> Result<Option<Version>> {
+        let metadata: Vec<_> = metadata
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), v.clone()))
+            .collect();
+        let written = self
+            .write(key, body, guard, &Headers::default(), &metadata)
+            .await?;
+        Ok(written.and_then(|w| w.version))
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
+        Ok(self
+            .page(prefix, None, None, usize::MAX, None)
+            .await?
+            .entries)
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        let (me, key) = (self.clone(), key.to_owned());
+        blocking(move || {
+            me.locked(|| {
+                if let Some(meta) = me.meta(&key)? {
+                    std::fs::remove_file(me.path("objects", &Self::object_file(&key)))?;
+                    me.drop_blobs(&meta.blobs);
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<Object>> {
+        let (me, key) = (self.clone(), key.to_owned());
+        blocking(move || Ok(me.meta(&key)?.map(|meta| meta.object))).await
+    }
+
+    async fn read(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Body)>> {
+        let (me, key) = (self.clone(), key.to_owned());
+        let found = blocking(move || me.snapshot(&key, range)).await?;
+        Ok(found.map(|(object, files)| (object, chunks(files))))
+    }
+
+    /// A token is the last key or common prefix of its page.
+    async fn page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        delimiter: Option<&str>,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<Page> {
+        let (me, prefix) = (self.clone(), prefix.to_owned());
+        let (start_after, delimiter, token) = (
+            start_after.map(str::to_owned),
+            delimiter.map(str::to_owned),
+            token.map(str::to_owned),
+        );
+        blocking(move || {
+            me.page_sync(
+                &prefix,
+                start_after.as_deref(),
+                delimiter.as_deref(),
+                max,
+                token.as_deref(),
+            )
+        })
+        .await
+    }
+
     async fn write(
         &self,
         key: &str,
@@ -533,16 +704,9 @@ impl Store for Local {
         headers: &Headers,
         metadata: &[(String, String)],
     ) -> Result<Option<Written>> {
-        let body = bytes(body)?;
-        let etag = hex(&md5(&body));
-        let blobs = vec![(self.put_blob(&body)?, body.len() as u64)];
-        let object = new_object(body.len() as u64, etag, headers, metadata);
-        let stored = self.locked(|| self.commit(key, object, blobs, guard.as_ref()))?;
-        Ok(stored.map(|o| Written {
-            version: Some(o.version),
-            etag: o.etag,
-            modified_ms: Some(o.modified_ms),
-        }))
+        let (me, key) = (self.clone(), key.to_owned());
+        let (headers, metadata) = (headers.clone(), metadata.to_vec());
+        blocking(move || me.write_sync(&key, body, guard.as_ref(), &headers, &metadata)).await
     }
 
     async fn begin(
@@ -551,59 +715,82 @@ impl Store for Local {
         headers: &Headers,
         metadata: &[(String, String)],
     ) -> Result<String> {
-        let id = random();
-        let upload = Upload {
-            key: key.to_owned(),
-            headers: headers.clone(),
-            metadata: metadata.to_vec(),
-            parts: BTreeMap::new(),
-        };
-        self.save_upload(&id, &upload)?;
-        Ok(id)
+        let (me, key) = (self.clone(), key.to_owned());
+        let (headers, metadata) = (headers.clone(), metadata.to_vec());
+        blocking(move || {
+            let id = random();
+            let upload = Upload {
+                key,
+                headers,
+                metadata,
+                parts: BTreeMap::new(),
+            };
+            me.save_upload(&id, &upload)?;
+            Ok(id)
+        })
+        .await
     }
 
     async fn part(&self, key: &str, upload: &str, n: u32, body: Bytes) -> Result<String> {
         if !(1..=10_000).contains(&n) {
             return Err(refused(format!("PART {key}"), 400, "InvalidArgument"));
         }
-        let etag = hex(&md5(&body));
-        let blob = self.put_blob(&body)?;
-        let part = (etag.clone(), body.len() as u64, blob);
-        let old = self.locked(|| {
-            let mut state = self.upload(key, upload)?;
-            let old = state.parts.insert(n, part.clone());
-            self.save_upload(upload, &state)?;
-            Ok(old)
-        });
-        match old {
-            Ok(old) => old.map(|(_, _, old)| self.drop_blob(&old)),
-            Err(e) => {
-                self.drop_blob(&part.2);
-                return Err(e);
-            }
-        };
-        Ok(etag)
+        let (me, key, upload) = (self.clone(), key.to_owned(), upload.to_owned());
+        blocking(move || {
+            let etag = hex(&md5(&body));
+            let blob = me.put_blob(&body)?;
+            let part = (etag.clone(), body.len() as u64, blob);
+            let old = me.locked(|| {
+                let mut state = me.upload(&key, &upload)?;
+                let old = state.parts.insert(n, part.clone());
+                me.save_upload(&upload, &state)?;
+                Ok(old)
+            });
+            match old {
+                Ok(old) => old.map(|(_, _, old)| me.drop_blob(&old)),
+                Err(e) => {
+                    me.drop_blob(&part.2);
+                    return Err(e);
+                }
+            };
+            Ok(etag)
+        })
+        .await
     }
 
     async fn complete(&self, key: &str, upload: &str, parts: &[(u32, String)]) -> Result<Written> {
-        self.locked(|| self.complete_locked(key, upload, parts))
+        let (me, key, upload, parts) = (
+            self.clone(),
+            key.to_owned(),
+            upload.to_owned(),
+            parts.to_vec(),
+        );
+        blocking(move || me.locked(|| me.complete_locked(&key, &upload, &parts))).await
     }
 
     async fn abort(&self, key: &str, upload: &str) -> Result<()> {
-        self.locked(|| {
-            let state = self.upload(key, upload)?;
-            self.forget(upload, &state);
-            Ok(())
+        let (me, key, upload) = (self.clone(), key.to_owned(), upload.to_owned());
+        blocking(move || {
+            me.locked(|| {
+                let state = me.upload(&key, &upload)?;
+                me.forget(&upload, &state);
+                Ok(())
+            })
         })
+        .await
     }
 
     async fn parts(&self, key: &str, upload: &str) -> Result<Vec<(u32, String, u64)>> {
-        let state = self.upload(key, upload)?;
-        Ok(state
-            .parts
-            .into_iter()
-            .map(|(n, (etag, size, _))| (n, etag, size))
-            .collect())
+        let (me, key, upload) = (self.clone(), key.to_owned(), upload.to_owned());
+        blocking(move || {
+            let state = me.upload(&key, &upload)?;
+            Ok(state
+                .parts
+                .into_iter()
+                .map(|(n, (etag, size, _))| (n, etag, size))
+                .collect())
+        })
+        .await
     }
 }
 
