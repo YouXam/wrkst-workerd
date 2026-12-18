@@ -975,9 +975,18 @@ impl Server {
             .collect()
     }
 
-    /// The admin channel's `stats()`: how many of the services are Workers.
-    pub fn worker_service_count(&self) -> u32 {
-        u32::try_from(self.workers().len()).unwrap_or(u32::MAX)
+    /// The admin channel's `stats()`: every Worker service, in config order and then the
+    /// dynamically added ones, with the CPU time its workers spent running (microseconds) since
+    /// the factory compiled it: monotonic for the life of the factory.
+    pub fn worker_cpu_stats(&self) -> Vec<ffi::WorkerCpu> {
+        let factory = self.factory.raw();
+        self.workers()
+            .into_iter()
+            .map(|(name, _)| ffi::WorkerCpu {
+                cpu_micros: ffi::factory_worker_cpu_micros(factory, &name),
+                service_name: name,
+            })
+            .collect()
     }
 
     /// The channel to the default entrypoint of the service `name`, if it is a Worker: what a

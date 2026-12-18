@@ -254,10 +254,10 @@ impl ServerHandle {
             .upgrade()
             .ok_or_else(|| kj::disconnected!("the server is shutting down"))
     }
-    pub(crate) fn worker_service_count(&self) -> u32 {
+    pub(crate) fn worker_cpu_stats(&self) -> Vec<ffi::WorkerCpu> {
         self.0
             .upgrade()
-            .map_or(0, |server| server.worker_service_count())
+            .map_or_else(Vec::new, |server| server.worker_cpu_stats())
     }
 }
 

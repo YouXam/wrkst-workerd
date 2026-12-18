@@ -32,6 +32,12 @@
 
 #include <cstring>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
 namespace workerd::server {
 
 // The answer of a `workerRouter` whose dispatch header names a Worker this instance has not
@@ -288,24 +294,96 @@ Worker::Actor::Id normalizeActorId(Worker::Actor::Id id) {
   return kj::mv(id);
 }
 
+kj::Rc<CpuCounter> WorkerFactory::Impl::workerCpuCounter(kj::StringPtr name) {
+  auto key = kj::str(name);
+  KJ_IF_SOME(counter, workerCpu.find(key)) {
+    return counter.addRef();
+  }
+  auto counter = kj::rc<CpuCounter>();
+  workerCpu.insert(kj::mv(key), counter.addRef());
+  return counter;
+}
+
+uint64_t factory_worker_cpu_micros(const WorkerFactory& factory, ::rust::Str serviceName) {
+  auto key = kj::str(serviceName);
+  KJ_IF_SOME(counter, factory.getImpl().workerCpu.find(key)) {
+    return counter->nanos() / 1000;
+  }
+  return 0;
+}
+
 // =======================================================================================
 // Single-tenant policy (the limits are in single-tenant-policy.h): observers, and tracing that
 // feeds tail workers directly.
 
 namespace {
 
+// What this thread has spent on the CPU, in nanoseconds. While a worker's isolate is locked, the
+// lock's holder runs its JavaScript on this thread, so the time between taking and releasing the
+// lock is that worker's CPU time.
+uint64_t threadCpuNanos() {
+#ifdef _WIN32
+  FILETIME creation, exit, kernel, user;
+  if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) {
+    return 0;
+  }
+  auto toNanos = [](const FILETIME& time) {
+    return ((uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime) * 100;
+  };
+  return toNanos(kernel) + toNanos(user);
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+    return 0;
+  }
+  return uint64_t(ts.tv_sec) * 1000000000u + uint64_t(ts.tv_nsec);
+#endif
+}
+
+// Times one isolate lock: from `locked()`, once the lock is held, until `stop()` as the lock is
+// released, and adds the difference to the service's counter.
+class CpuLockTiming final: public IsolateObserver::LockTiming {
+ public:
+  explicit CpuLockTiming(const CpuCounter& counter): counter(counter) {}
+
+  void locked() override {
+    lockedAt = threadCpuNanos();
+  }
+
+  void stop() override {
+    KJ_IF_SOME(start, lockedAt) {
+      auto now = threadCpuNanos();
+      if (now > start) {
+        counter.add(now - start);
+      }
+      lockedAt = kj::none;
+    }
+  }
+
+ private:
+  const CpuCounter& counter;
+  kj::Maybe<uint64_t> lockedAt;
+};
+
 // Enables async tracing for an isolate (--async-trace, --async-trace-stacks,
 // --async-trace-promises) and writes each of its contexts to the --async-trace file, if there is
-// one.
-class AsyncTraceIsolateObserver final: public IsolateObserver {
+// one, and counts the CPU time the isolate spends under lock for its service (`cpu`, none for a
+// worker that is no service, such as a Worker Loader worker).
+class ServerIsolateObserver final: public IsolateObserver {
  public:
-  AsyncTraceIsolateObserver(
-      kj::Maybe<const AsyncTraceWriter&> writer, uint32_t stackDepth, bool promises)
+  ServerIsolateObserver(kj::Maybe<const AsyncTraceWriter&> writer,
+      uint32_t stackDepth,
+      bool promises,
+      kj::Maybe<kj::Rc<CpuCounter>> cpu)
       : writer(writer),
         stackDepth(stackDepth),
-        promises(promises) {}
+        promises(promises),
+        cpu(kj::mv(cpu)) {}
 
   kj::Maybe<AsyncTraceConfig> getAsyncTraceConfig() const override {
+    if (writer == kj::none && stackDepth == 0 && !promises) {
+      return kj::none;
+    }
     return AsyncTraceConfig{.stackDepth = stackDepth, .promises = promises};
   }
 
@@ -317,21 +395,27 @@ class AsyncTraceIsolateObserver final: public IsolateObserver {
     }
   }
 
+  kj::Maybe<kj::Own<LockTiming>> tryCreateLockTiming(
+      kj::OneOf<SpanParent, kj::Maybe<RequestObserver&>> parentOrRequest) const override {
+    KJ_IF_SOME(c, cpu) {
+      return kj::Own<LockTiming>(kj::heap<CpuLockTiming>(*c));
+    }
+    return kj::none;
+  }
+
  private:
   kj::Maybe<const AsyncTraceWriter&> writer;
   uint32_t stackDepth;
   bool promises;
+  kj::Maybe<kj::Rc<CpuCounter>> cpu;
 };
 
-// The observer of each isolate: an AsyncTraceIsolateObserver if any async trace option is set,
-// otherwise the default one, which changes nothing.
-kj::Own<IsolateObserver> newIsolateObserver(const WorkerFactory::Options& options) {
-  if (options.asyncTraceWriter != kj::none || options.asyncTraceStackDepth > 0 ||
-      options.asyncTracePromises) {
-    return kj::atomicRefcounted<AsyncTraceIsolateObserver>(
-        options.asyncTraceWriter, options.asyncTraceStackDepth, options.asyncTracePromises);
-  }
-  return kj::atomicRefcounted<IsolateObserver>();
+// The observer of each isolate: counts CPU for its service, and enables async tracing when the
+// options ask.
+kj::Own<IsolateObserver> newIsolateObserver(
+    const WorkerFactory::Options& options, kj::Maybe<kj::Rc<CpuCounter>> cpu) {
+  return kj::atomicRefcounted<ServerIsolateObserver>(options.asyncTraceWriter,
+      options.asyncTraceStackDepth, options.asyncTracePromises, kj::mv(cpu));
 }
 
 // Records a request's outcome on its tracer, wrapping the WorkerInterface to observe failures.
@@ -1617,6 +1701,11 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   TRACE_EVENT("workerd", "factory_new_worker()", "name", name.cStr());
   auto impl = kj::refcounted<CompiledWorker::Impl>(constFactory, kj::mv(name));
   impl->isDynamic = dynamicSource != kj::none;
+  // A Worker Loader worker is not a service of its own: its CPU is not reported.
+  kj::Maybe<kj::Rc<CpuCounter>> cpu;
+  if (!impl->isDynamic) {
+    cpu = factory.workerCpuCounter(impl->name);
+  }
   ErrorReporter errorReporter;
   auto& options = *factory.options;
   bool experimental = options.experimental;
@@ -1722,8 +1811,13 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
         workerSource.variant.is<WorkerSource::ScriptSource>() && !usingNewModuleRegistry
         ? Worker::ConsoleMode::INSPECTOR_ONLY
         : options.loggingOptions.consoleMode;
-    return kj::atomicRefcounted<Worker::Isolate>(kj::mv(api), newIsolateObserver(options),
-        isolateName, kj::mv(limitEnforcer), policy, kj::mv(isolateLoggingOptions));
+    kj::Maybe<kj::Rc<CpuCounter>> isolateCpu;
+    KJ_IF_SOME(c, cpu) {
+      isolateCpu = c.addRef();
+    }
+    return kj::atomicRefcounted<Worker::Isolate>(kj::mv(api),
+        newIsolateObserver(options, kj::mv(isolateCpu)), isolateName, kj::mv(limitEnforcer), policy,
+        kj::mv(isolateLoggingOptions));
   };
 
   // With the inspector enabled it is always fully trusted.

@@ -1205,6 +1205,21 @@ class TestAdminClient {
     return client.statsRequest().send().wait(ws).getWorkerServiceCount();
   }
 
+  struct WorkerCpu {
+    kj::String serviceName;
+    uint64_t cpuMicros;
+  };
+
+  kj::Array<WorkerCpu> workerCpu() {
+    auto response = client.statsRequest().send().wait(ws);
+    auto workers = response.getWorkers();
+    auto result = kj::heapArrayBuilder<WorkerCpu>(workers.size());
+    for (auto worker: workers) {
+      result.add(WorkerCpu{kj::str(worker.getServiceName()), worker.getCpuMicros()});
+    }
+    return result.finish();
+  }
+
   template <typename Func>
   AdminAddResult addWorker(
       kj::StringPtr serviceName, kj::ArrayPtr<const byte> digest, Func&& buildWorker) {
@@ -1320,6 +1335,110 @@ void expectRouteUnavailable(TestServer& test, kj::StringPtr route) {
       "\n"
       "\n"
       "Service Unavailable"));
+}
+
+KJ_TEST("Server: admin stats reports each Worker's cumulative CPU time") {
+  TestServer test(R"((
+    services = [
+      ( name = "light",
+        worker = (
+          compatibilityDate = "2024-10-01",
+          modules = [(
+            name = "worker.js",
+            esModule = `export default { fetch() {
+            `  let x = 0;
+            `  for (let i = 0; i < 1000000; i++) x = (x * 31 + i) | 0;
+            `  return new Response(x === 0x7fffffff ? "hit" : "busy");
+            `} }
+          )]
+        )
+      ),
+      ( name = "heavy",
+        worker = (
+          compatibilityDate = "2024-10-01",
+          modules = [(
+            name = "worker.js",
+            esModule = `export default { fetch() {
+            `  let x = 0;
+            `  for (let i = 0; i < 4000000; i++) x = (x * 31 + i) | 0;
+            `  return new Response(x === 0x7fffffff ? "hit" : "busy");
+            `} }
+          )]
+        )
+      ),
+      ( name = "ingress", workerRouter = (header = "X-Worker-Route", servicePrefix = "dynamic/") )
+    ],
+    sockets = [
+      (name = "light", address = "light-addr", service = "light"),
+      (name = "heavy", address = "heavy-addr", service = "heavy"),
+      (name = "main", address = "test-addr", service = "ingress")
+    ]
+  ))"_kj);
+
+  TestAdminClient admin(test);
+  test.start();
+  KJ_EXPECT(admin.stats() == 2);
+
+  auto hit = [&](kj::StringPtr address) {
+    auto conn = test.connect(address);
+    conn.httpGet200("/", "busy");
+  };
+  // Warm up both Workers, so the loop runs optimized during the measured requests.
+  for (int i = 0; i < 2; ++i) {
+    hit("light-addr");
+    hit("heavy-addr");
+  }
+
+  auto cpuOf = [](kj::ArrayPtr<const TestAdminClient::WorkerCpu> stats, kj::StringPtr name) {
+    for (auto& worker: stats) {
+      if (worker.serviceName == name) {
+        return worker.cpuMicros;
+      }
+    }
+    KJ_FAIL_REQUIRE("no CPU reported for Worker", name);
+    return uint64_t(0);
+  };
+
+  auto before = admin.workerCpu();
+  KJ_EXPECT(before.size() == 2);
+  auto lightBefore = cpuOf(before, "light");
+  auto heavyBefore = cpuOf(before, "heavy");
+  for (int i = 0; i < 4; ++i) {
+    hit("light-addr");
+    hit("heavy-addr");
+  }
+  auto after = admin.workerCpu();
+  auto lightAfter = cpuOf(after, "light");
+  auto heavyAfter = cpuOf(after, "heavy");
+  // Monotonic, and each ran its own loop: the heavy Worker's loop is 4 times as long.
+  KJ_EXPECT(lightAfter >= lightBefore, lightBefore, lightAfter);
+  KJ_EXPECT(heavyAfter >= heavyBefore, heavyBefore, heavyAfter);
+  auto lightUsed = lightAfter - lightBefore;
+  auto heavyUsed = heavyAfter - heavyBefore;
+  KJ_EXPECT(lightUsed > 0, lightUsed);
+  KJ_EXPECT(heavyUsed > lightUsed * 2, lightUsed, heavyUsed);
+
+  // Another call without running them keeps both values.
+  auto idle = admin.workerCpu();
+  KJ_EXPECT(cpuOf(idle, "light") == lightAfter);
+  KJ_EXPECT(cpuOf(idle, "heavy") == heavyAfter);
+
+  // A dynamically added Worker is reported too, its CPU growing with its requests.
+  auto added =
+      admin.addWorker("dynamic/busy", "busy-digest"_kjb, [](config::Worker::Builder worker) {
+    initModuleWorker(worker, R"(export default { fetch() {
+      let x = 0;
+      for (let i = 0; i < 2000000; i++) x = (x * 31 + i) | 0;
+      return new Response(x === 0x7fffffff ? "hit" : "busy");
+    } })"_kj);
+  });
+  KJ_EXPECT(added.status == admin::AddWorkerResult::ADDED, added.message);
+  expectRoute(test, "busy", "busy");
+  auto dynamicBefore = cpuOf(admin.workerCpu(), "dynamic/busy");
+  KJ_EXPECT(dynamicBefore > 0, dynamicBefore);
+  expectRoute(test, "busy", "busy");
+  auto dynamicAfter = cpuOf(admin.workerCpu(), "dynamic/busy");
+  KJ_EXPECT(dynamicAfter > dynamicBefore, dynamicBefore, dynamicAfter);
 }
 
 KJ_TEST("Server: admin RPC atomically adds routable workers with complete bindings") {

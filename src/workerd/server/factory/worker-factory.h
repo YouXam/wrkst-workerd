@@ -191,6 +191,9 @@ void factory_spawn(const WorkerFactory& factory, ::rust::Box<SpawnedTask> task);
 void factory_clear_tasks(const WorkerFactory& factory);
 kj::Promise<void> factory_settle_tasks(const WorkerFactory& factory);
 uint64_t factory_timer_now(const WorkerFactory& factory);
+// The CPU time, in microseconds, `serviceName`'s workers spent running until now: never
+// decreasing for the life of the factory; zero for a name it has not compiled.
+uint64_t factory_worker_cpu_micros(const WorkerFactory& factory, ::rust::Str serviceName);
 kj::Promise<void> factory_sleep(const WorkerFactory& factory, uint64_t nanos);
 // Completes on the next turn of the event loop.
 kj::Promise<void> factory_eval_later(const WorkerFactory& factory);

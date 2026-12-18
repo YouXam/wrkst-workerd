@@ -36,6 +36,15 @@ struct DispatchScheduledResult {
   }
 }
 
+struct WorkerCpu {
+  # One Worker service's cumulative CPU time spent running its JavaScript: the time its isolate
+  # was held under lock, on the threads that served it, since this process compiled the service.
+  # Microseconds; monotonic for the life of the service (and of the process, if a removed service
+  # is added again under the same name).
+  serviceName @0 :Text;
+  cpuMicros @1 :UInt64;
+}
+
 interface ScheduledCompletion {
   # One dispatched scheduled event's settlement. The event runs detached from this capability:
   # dropping it, or losing the admin connection, does not cancel the handler.
@@ -51,7 +60,10 @@ interface ScheduledCompletion {
 interface WorkerdAdmin {
   # Privileged process control interface served over the connected Unix stream passed by --admin-fd.
 
-  stats @0 () -> (workerServiceCount :UInt32);
+  stats @0 () -> (workerServiceCount :UInt32, workers :List(WorkerCpu));
+  # `workers` has one entry per Worker service: the config's, in config order, then the
+  # dynamically added ones, the removed ones not listed. Worker Loader workers are not services
+  # and have no entry.
 
   # Adds the Worker `worker` to the service graph as `serviceName`, which must not be the name of
   # a configured service. `digest` identifies the configuration: adding the same digest again

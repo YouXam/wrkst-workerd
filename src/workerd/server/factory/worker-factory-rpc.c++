@@ -340,7 +340,15 @@ WorkerdAdminImpl::WorkerdAdminImpl(const WorkerFactory& factory, ::rust::Box<Ser
       server(kj::mv(server)) {}
 
 kj::Promise<void> WorkerdAdminImpl::stats(StatsContext context) {
-  context.getResults().setWorkerServiceCount(server->worker_service_count());
+  auto stats = server->worker_cpu_stats();
+  auto results = context.getResults();
+  results.setWorkerServiceCount(stats.size());
+  auto workers = results.initWorkers(stats.size());
+  for (size_t i = 0; i < stats.size(); ++i) {
+    auto name = std::string(stats[i].service_name);
+    workers[i].setServiceName(kj::StringPtr(name.c_str(), name.size()));
+    workers[i].setCpuMicros(stats[i].cpu_micros);
+  }
   return kj::READY_NOW;
 }
 

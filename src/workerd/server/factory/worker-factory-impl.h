@@ -21,6 +21,8 @@
 #include <capnp/rpc-twoparty.h>
 #include <capnp/serialize.h>
 
+#include <atomic>
+
 namespace workerd::server {
 
 using kj_rs::Rust;
@@ -78,6 +80,21 @@ uint startInspector(kj::String address, InspectorServiceIsolateRegistrar& regist
 
 // =======================================================================================
 
+// CPU time one Worker service's workers spent running their JavaScript, in nanoseconds while
+// their isolate was locked. Atomic: a worker's lock is taken on whichever thread serves it.
+class CpuCounter final {
+ public:
+  void add(uint64_t nanos) const {
+    nanosTotal.fetch_add(nanos, std::memory_order_relaxed);
+  }
+  uint64_t nanos() const {
+    return nanosTotal.load(std::memory_order_relaxed);
+  }
+
+ private:
+  mutable std::atomic<uint64_t> nanosTotal{0};
+};
+
 class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
  public:
   Impl(WorkerFactory& factory,
@@ -115,6 +132,11 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   ChannelTokenHandler channelTokenHandler;
   kj::Maybe<::rust::Box<ServerHandle>> server;
   kj::Maybe<kj::Own<InspectorServiceIsolateRegistrar>> inspectorRegistrar;
+
+  // Each Worker service's CPU time, by service name. Kept for the life of the factory, so a
+  // service removed and added again under the same name continues where it left off.
+  kj::HashMap<kj::String, kj::Rc<CpuCounter>> workerCpu;
+  kj::Rc<CpuCounter> workerCpuCounter(kj::StringPtr name);
 
   // The Docker client of an actor's container. Actors and `setInactivityTimeout()` timers own the
   // client; while one lives, the actor's next incarnation takes the same one.

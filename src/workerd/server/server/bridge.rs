@@ -157,6 +157,12 @@ pub mod ffi {
         handlers: Vec<String>,
     }
 
+    /// One Worker service's cumulative CPU time, as the admin channel's `stats()` reports it.
+    struct WorkerCpu {
+        service_name: String,
+        cpu_micros: u64,
+    }
+
     /// What the factory learned while compiling a worker.
     struct WorkerInfo {
         entrypoints: Vec<EntrypointInfo>,
@@ -476,6 +482,9 @@ pub mod ffi {
         async fn factory_settle_tasks(factory: &WorkerFactory) -> Result<()>;
         /// The reading of the factory's `kj::Timer`, in nanoseconds since the timer's origin.
         fn factory_timer_now(factory: &WorkerFactory) -> u64;
+        /// The CPU time, in microseconds, `service_name`'s workers spent running until now: never
+        /// decreasing for the life of the factory; zero for a name it has not compiled.
+        fn factory_worker_cpu_micros(factory: &WorkerFactory, service_name: &str) -> u64;
         /// Completes `nanos` from now on the factory's `kj::Timer`.
         async fn factory_sleep(factory: &WorkerFactory, nanos: u64);
         /// Completes on the next turn of the event loop (`kj::evalLater()`).
@@ -1149,8 +1158,9 @@ pub mod ffi {
         /// fails once the server is gone.
         type ServerHandle;
         fn server_clone(self: &ServerHandle) -> Box<ServerHandle>;
-        /// The admin channel's `stats()`: how many services are Workers.
-        fn worker_service_count(self: &ServerHandle) -> u32;
+        /// The admin channel's `stats()`: every Worker service and its cumulative CPU time, in
+        /// microseconds, spent running its JavaScript.
+        fn worker_cpu_stats(self: &ServerHandle) -> Vec<WorkerCpu>;
         /// The admin channel's `addWorker`, which takes the worker as `words` (an encoded
         /// `config::Worker`) and runs in two calls: `add_worker_task_new` takes it, and
         /// `add_worker_task_run` compiles it into a worker named `service_name`, links it into
