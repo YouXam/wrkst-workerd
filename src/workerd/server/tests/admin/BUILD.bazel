@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("//:build/wd_py_test.bzl", "wd_py_test")
 
 wd_py_test(
@@ -12,5 +13,30 @@ wd_py_test(
         "//samples:helloworld/worker.js",
         "//src/workerd/server:workerd",
     ],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+cc_binary(
+    name = "admin-cli",
+    srcs = ["admin-cli.c++"],
+    deps = [
+        "//src/workerd/server:workerd-admin_capnp",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/kj:kj-async",
+    ],
+)
+
+wd_py_test(
+    name = "dynamic-handoff-test",
+    srcs = ["dynamic-handoff-test.py"],
+    args = [
+        "$(location //src/workerd/server:workerd)",
+        "$(location :admin-cli)",
+    ],
+    data = [
+        ":admin-cli",
+        "//src/workerd/server:workerd",
+    ],
+    size = "large",
     target_compatible_with = ["@platforms//os:linux"],
 )

@@ -678,6 +678,24 @@ impl ClusterNode {
         self.namespaces.borrow_mut().insert(hash, namespace);
     }
 
+    /// Takes over the alarm index entries of `unique_key`'s namespace from any node, scheduling
+    /// each in `namespace` here: whoever serves the namespace runs its alarms.
+    pub async fn adopt_alarms(&self, unique_key: &str, namespace: &Rc<ActorNamespace>) {
+        let schedule = |alarm: cluster::Adopted| {
+            let (actor, name) = (&alarm.actor, alarm.name.as_deref());
+            if let Err(e) = namespace.adopt_alarm(actor, name, alarm.at_ms) {
+                tracing::warn!("scheduling an adopted alarm: {}", e.description());
+            }
+        };
+        self.cluster.adopt_alarms(unique_key, schedule).await;
+    }
+
+    /// Forgets this node's alarm index entries for `unique_key`'s namespace, which a removed
+    /// Worker leaves to whoever serves it next.
+    pub fn forget_alarms(&self, unique_key: &str) {
+        self.cluster.forget_alarms(unique_key);
+    }
+
     /// Whether this instance is handing off `object`, named `<namespace hash>/<root key>`.
     pub fn hands_off(&self, object: &str) -> bool {
         let Some((hash, key)) = object.split_once('/') else {

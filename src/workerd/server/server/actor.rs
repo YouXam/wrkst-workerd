@@ -150,6 +150,9 @@ pub struct ActorNamespace {
     resolving: RefCell<HashMap<String, Rc<Notify>>>,
     /// Set for the namespace of a worker that cannot handle requests (`set_broken`).
     broken: Cell<bool>,
+    /// Set while the namespace's worker is removed, until its objects are handed off: new
+    /// requests and claims are sent on to where the object goes.
+    removing: Cell<bool>,
     /// Actors a stop left as they were at its deadline: they end as the process exits.
     left_behind: RefCell<Vec<Rc<ActorContainer>>>,
 }
@@ -197,6 +200,7 @@ impl ActorNamespace {
             directory: OnceCell::new(),
             resolving: RefCell::new(HashMap::new()),
             broken: Cell::new(false),
+            removing: Cell::new(false),
             left_behind: RefCell::new(Vec::new()),
         })
     }
@@ -205,6 +209,12 @@ impl ActorNamespace {
     /// instance never claims an actor it cannot run, and declines dead peers' alarms.
     pub fn set_broken(&self) {
         self.broken.set(true);
+    }
+
+    /// The namespace's worker was removed (`begin_removal`): it starts no request or claim from
+    /// now on, while its objects hand off.
+    pub fn begin_removal(&self) {
+        self.removing.set(true);
     }
 
     /// Puts a durable namespace on disk under the cluster's control; before `link`.
@@ -266,6 +276,12 @@ impl ActorNamespace {
             return Err(invalid_config_error());
         }
         let key = ffi::actor_id_key(&id);
+        if self.removing.get() {
+            return Err(moved(&format!(
+                "{}/{key}: this Worker was removed",
+                self.unique_key().unwrap_or_default()
+            )));
+        }
         if let Some(container) = self.led_container(&key) {
             return Ok(Resolved::Here(Client(container)));
         }
@@ -726,6 +742,11 @@ impl ActorNamespaceHandle {
             .upgrade()
             .ok_or_else(|| kj::disconnected!("the Durable Object namespace is gone"))?;
         let metadata = ffi::new_request_metadata(KjMaybe::None, KjMaybe::None);
+        // A removed Worker's namespace starts nothing: whoever serves it next adopts its alarms
+        // from the index.
+        if namespace.removing.get() {
+            return Ok(AlarmLedElsewhere::new(AlarmElsewhere::Done).into_kj());
+        }
         let Some(node) = namespace.cluster().map(Rc::clone) else {
             return namespace.container_for(id).start_request(metadata);
         };

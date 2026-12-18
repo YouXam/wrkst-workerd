@@ -440,6 +440,20 @@ impl Cluster {
         self.alarms.round(&self.registry, now_ms, adopted).await;
     }
 
+    /// Takes over every alarm index entry of `ns` (its `namespace_hash`) from any node, for
+    /// whoever now serves it (`alarms::Index::adopt_namespace`).
+    pub async fn adopt_alarms(&self, ns: &str, adopted: impl FnMut(Adopted)) {
+        self.alarms
+            .adopt_namespace(&namespace_hash(ns), adopted)
+            .await;
+    }
+
+    /// Lets go of the alarm index entries of `ns` (its `namespace_hash`), which a removed
+    /// Worker's namespace had here (`alarms::Index::forget_namespace`).
+    pub fn forget_alarms(&self, ns: &str) {
+        self.alarms.forget_namespace(&namespace_hash(ns));
+    }
+
     pub async fn refresh_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<()> {
         self.leadership.refresh_route(ns, actor, now_ms).await
     }

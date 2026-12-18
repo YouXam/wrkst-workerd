@@ -109,6 +109,9 @@ const CONCURRENCY: usize = 32;
 /// An object, as the index keys it: namespace hash and actor.
 type Key = (String, String);
 
+/// Each object's earliest entry for a namespace, as `(node, entry)`.
+type Earliest = BTreeMap<String, (String, Entry)>;
+
 /// One object's alarm on this node: the entry this node has in the
 /// bucket, and the alarm the entry should be for.
 #[derive(Default)]
@@ -116,6 +119,16 @@ struct Armed {
     indexed: Option<Entry>,
     want: Option<u64>,
     name: Option<String>,
+}
+
+impl Armed {
+    /// Wants the object's alarm `at_ms` at the earliest, with `name` if it has none yet.
+    fn aim(&mut self, name: Option<&str>, at_ms: u64) {
+        if self.name.is_none() {
+            self.name = name.map(str::to_owned);
+        }
+        self.want = Some(self.want.map_or(at_ms, |w| w.min(at_ms)));
+    }
 }
 
 /// An alarm this node took over from a dead one, to schedule here.
@@ -379,6 +392,131 @@ impl Index {
         }
         self.arm(namespace, actor, None, None).await?;
         Ok(false)
+    }
+
+    /// Every index entry for `namespace` on any node: each object's earliest `(node, entry)`,
+    /// and the later ones it supersedes.
+    async fn namespace_entries(&self, namespace: &str) -> (Earliest, Vec<(String, Entry)>) {
+        let nodes = match self.alarms.nodes().await {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                tracing::warn!("listing the nodes with alarms: {e}");
+                return (BTreeMap::new(), Vec::new());
+            }
+        };
+        let mut earliest = Earliest::new();
+        let mut superseded = Vec::new();
+        for node in nodes {
+            let entries = match self.alarms.list(&node).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    tracing::warn!("listing {node}'s alarms: {e}");
+                    continue;
+                }
+            };
+            for entry in entries.into_iter().filter(|e| e.namespace == namespace) {
+                match earliest.get(&entry.actor) {
+                    Some((_, kept)) if kept.at_ms <= entry.at_ms => {
+                        superseded.push((node.clone(), entry));
+                    }
+                    _ => {
+                        if let Some((old_node, old)) =
+                            earliest.insert(entry.actor.clone(), (node.clone(), entry))
+                        {
+                            superseded.push((old_node, old));
+                        }
+                    }
+                }
+            }
+        }
+        (earliest, superseded)
+    }
+
+    /// Takes over every index entry for `namespace` from any node, so that whoever serves the
+    /// namespace schedules its alarms: entries under this node are kept, ones under others move
+    /// here and are deleted, and later entries for the same object go. Hands `adopted` each
+    /// object's earliest entry to schedule here. An entry that fails to move stays where it is.
+    pub async fn adopt_namespace(&self, namespace: &str, mut adopted: impl FnMut(Adopted)) {
+        let (earliest, superseded) = self.namespace_entries(namespace).await;
+        let mut moved = Vec::new();
+        for (actor, (node, entry)) in &earliest {
+            let name = match self.alarms.name(node, entry).await {
+                Ok(name) => name,
+                Err(e) => {
+                    tracing::warn!("reading {node}'s alarm: {e}");
+                    None
+                }
+            };
+            let key = (entry.namespace.clone(), entry.actor.clone());
+            if node == &self.node {
+                let mut armed = self.armed.borrow_mut();
+                let a = armed.entry(key).or_default();
+                match &a.indexed {
+                    Some(i) if i.at_ms <= entry.at_ms => {
+                        if i.seq != entry.seq {
+                            moved.push((node.clone(), entry.clone()));
+                        }
+                    }
+                    Some(_) => {
+                        if let Some(old) = a.indexed.replace(entry.clone()) {
+                            self.stale.borrow_mut().push(old);
+                        }
+                    }
+                    None => a.indexed = Some(entry.clone()),
+                }
+                a.aim(name.as_deref(), entry.at_ms);
+            } else {
+                let indexed = self
+                    .armed
+                    .borrow()
+                    .get(&key)
+                    .and_then(|a| a.indexed.as_ref().map(|i| i.at_ms));
+                if indexed.is_none_or(|i| entry.at_ms < i) {
+                    if let Err(e) = self.put(key.clone(), entry.at_ms, name.as_deref()).await {
+                        tracing::warn!("indexing {namespace}'s alarm here: {e}");
+                        continue;
+                    }
+                    let mut armed = self.armed.borrow_mut();
+                    armed
+                        .entry(key)
+                        .or_default()
+                        .aim(name.as_deref(), entry.at_ms);
+                }
+                moved.push((node.clone(), entry.clone()));
+            }
+            adopted(Adopted {
+                namespace: entry.namespace.clone(),
+                actor: actor.clone(),
+                name,
+                at_ms: entry.at_ms,
+            });
+        }
+        moved.extend(superseded);
+        for (node, entry) in moved {
+            let kept = node == self.node
+                && self
+                    .armed
+                    .borrow()
+                    .get(&(entry.namespace.clone(), entry.actor.clone()))
+                    .and_then(|a| a.indexed.as_ref())
+                    .is_some_and(|i| i.seq == entry.seq && i.at_ms == entry.at_ms);
+            if !kept && let Err(e) = self.alarms.delete(&node, &entry).await {
+                tracing::warn!("deleting {node}'s adopted alarm: {e}");
+            }
+        }
+    }
+
+    /// Forgets what this node has indexed and armed for `namespace`, which a removed Worker left:
+    /// the entries in the bucket stay for whoever serves the namespace next, and this node writes
+    /// nothing more for it.
+    pub fn forget_namespace(&self, namespace: &str) {
+        self.armed.borrow_mut().retain(|(ns, _), _| ns != namespace);
+        self.elsewhere
+            .borrow_mut()
+            .retain(|(ns, _), _| ns != namespace);
+        self.stale
+            .borrow_mut()
+            .retain(|entry| entry.namespace != namespace);
     }
 
     /// The nodes with entries other than `known`.

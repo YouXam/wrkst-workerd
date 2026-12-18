@@ -1,0 +1,110 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+//     https://opensource.org/licenses/Apache-2.0
+//
+// One admin RPC per line of stdin, over the fd a server was given as `--admin-fd`, for tests
+// that drive several workerd processes (`dynamic-handoff-test.py`). One connection serves every
+// command: `add <name> <source>`, `do <class> <uniqueKey> <name> <source>`, `remove <name>`,
+// `stats`, `quit`.
+#include <workerd/server/workerd-admin.capnp.h>
+#include <workerd/server/workerd.capnp.h>
+
+#include <capnp/rpc-twoparty.h>
+#include <kj/async-io.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace admin = workerd::server::admin;
+namespace config = workerd::server::config;
+
+static std::string readFile(const std::string& path) {
+  std::ifstream file(path);
+  std::stringstream text;
+  text << file.rdbuf();
+  return text.str();
+}
+
+int main(int argc, char** argv) {
+  if (argc != 2) {
+    fprintf(stderr, "usage: %s <admin-fd>\n", argv[0]);
+    return 2;
+  }
+  auto io = kj::setupAsyncIo();
+  auto stream = io.lowLevelProvider->wrapSocketFd(atoi(argv[1]));
+  capnp::TwoPartyClient rpc(*stream);
+  auto client = rpc.bootstrap().castAs<admin::WorkerdAdmin>();
+
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    std::istringstream words(line);
+    std::string op, name, source, className, uniqueKey;
+    words >> op;
+    if (op == "quit") return 0;
+    if (op == "stats") {
+      auto reply = client.statsRequest().send().wait(io.waitScope);
+      printf("stats %u\n", reply.getWorkerServiceCount());
+    } else if (op == "remove") {
+      words >> name;
+      auto request = client.removeWorkerRequest();
+      request.setServiceName(name.c_str());
+      auto reply = request.send().wait(io.waitScope);
+      auto result = reply.getResult();
+      switch (result.which()) {
+        case admin::RemoveWorkerResult::Which::REMOVED: printf("removed\n"); break;
+        case admin::RemoveWorkerResult::Which::NOT_FOUND: printf("notFound\n"); break;
+        case admin::RemoveWorkerResult::Which::RESTART_REQUIRED:
+          printf("restartRequired: %s\n", result.getRestartRequired().cStr());
+          break;
+        case admin::RemoveWorkerResult::Which::ERROR:
+          printf("error: %s\n", result.getError().cStr());
+          break;
+      }
+    } else {
+      // add <name> <source-file>, or do <class> <uniqueKey> <name> <source-file>.
+      bool durable = op == "do";
+      if (durable) words >> className >> uniqueKey;
+      words >> name >> source;
+      auto text = readFile(source);
+      capnp::MallocMessageBuilder message;
+      auto worker = message.initRoot<config::Worker>();
+      worker.setCompatibilityDate("2026-01-01");
+      auto module = worker.initModules(1)[0];
+      module.setName("worker.js");
+      module.setEsModule(text.c_str());
+      if (durable) {
+        auto ns = worker.initDurableObjectNamespaces(1)[0];
+        ns.setClassName(className.c_str());
+        ns.setUniqueKey(uniqueKey.c_str());
+        worker.initDurableObjectStorage().setLocalDisk("local");
+        auto binding = worker.initBindings(1)[0];
+        binding.setName("COUNTER");
+        binding.initDurableObjectNamespace().setClassName(className.c_str());
+      }
+      auto request = client.addWorkerRequest();
+      request.setServiceName(name.c_str());
+      // At most 32 bytes: the head of the source stands in for a digest here.
+      request.setDigest(kj::ArrayPtr<const kj::byte>(
+          reinterpret_cast<const kj::byte*>(text.data()), kj::min(text.size(), size_t(32))));
+      request.setWorker(worker.asReader());
+      auto reply = request.send().wait(io.waitScope);
+      auto result = reply.getResult();
+      switch (result.which()) {
+        case admin::AddWorkerResult::Which::ADDED: printf("added\n"); break;
+        case admin::AddWorkerResult::Which::ALREADY_LOADED: printf("alreadyLoaded\n"); break;
+        case admin::AddWorkerResult::Which::RESTART_REQUIRED:
+          printf("restartRequired: %s\n", result.getRestartRequired().cStr());
+          break;
+        case admin::AddWorkerResult::Which::ERROR:
+          printf("error: %s\n", result.getError().cStr());
+          break;
+      }
+    }
+    fflush(stdout);
+  }
+  return 0;
+}

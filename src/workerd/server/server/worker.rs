@@ -935,9 +935,10 @@ impl WorkerService {
         if self.broken.get() {
             return Err(invalid_config_error());
         }
-        if self.removed.get() {
-            // A binding kept across the removal must fail with an error the caller can catch, and
-            // the removal drain may have dropped the channels already.
+        // The object's own handoff (closing its WebSockets with 1001) still runs on a removed
+        // Worker, in the actor it dispatches to; everything else that was kept across the removal
+        // fails with an error the caller can catch, as the drain may have dropped the channels.
+        if self.removed.get() && !ffi::request_metadata_from_handoff(&metadata) {
             return Err(kj::failed!(
                 "jsg.Error: Cannot dispatch to a Worker that has been removed."
             ));

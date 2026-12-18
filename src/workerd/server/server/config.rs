@@ -28,6 +28,7 @@ use futures::future::RemoteHandle;
 use hashlink::LinkedHashMap;
 use kj_rs::KjMaybe;
 use kj_rs::KjOwn;
+use tokio::time::Instant;
 use workerd_capnp::config;
 use workerd_capnp::service;
 use workerd_capnp::service_designator;
@@ -674,8 +675,9 @@ pub struct Server {
     /// The exit drain, waiting for `dispatches_in_flight` to reach zero.
     pub(crate) dispatches_settled: RefCell<Option<oneshot::Sender<()>>>,
     /// Durable namespaces by `uniqueKey`, for actor tokens. A Worker the admin channel adds
-    /// registers its own, and one it removes forgets them.
-    namespaces_by_unique_key: RefCell<HashMap<String, Rc<ActorNamespace>>>,
+    /// registers its own; one it removes marks them `Releasing` while they hand their objects
+    /// off, and frees the keys once the drain ends.
+    namespaces_by_unique_key: RefCell<HashMap<String, UniqueKeyHolder>>,
     worker_loaders: RefCell<WorkerLoaders>,
     /// This instance's cluster, in cluster mode.
     cluster: Option<Rc<ClusterNode>>,
@@ -731,6 +733,20 @@ impl OtlpTracing {
     }
 }
 
+/// Who holds a `uniqueKey` in a server's registry.
+#[derive(Clone)]
+pub(crate) enum UniqueKeyHolder {
+    /// A live Worker's (or the config's) namespace.
+    Live(Rc<ActorNamespace>),
+    /// A removed Worker's namespace, still handing its objects off: `released` resolves when its
+    /// drain ends and frees the key. No deadline when the removal has no stop timeout to bound it
+    /// (outside a cluster).
+    Releasing {
+        released: Rc<tokio::sync::Notify>,
+        deadline: Option<Instant>,
+    },
+}
+
 /// One removal `removeWorker` started, still draining: the shutdown awaits it, and the next
 /// removal drops the entries of the ones that ended in the meantime.
 pub(crate) struct RemovalDrain {
@@ -769,12 +785,45 @@ impl Server {
         &self.admin
     }
 
-    /// Whether a namespace with `unique_key` is one this instance runs: a config's, or an added
-    /// Worker's.
-    pub(crate) fn has_unique_key(&self, unique_key: &str) -> bool {
-        self.namespaces_by_unique_key
-            .borrow()
-            .contains_key(unique_key)
+    /// Waits until `unique_key` is free, for a Worker the admin channel adds: one still held by
+    /// a removed Worker's namespace waits for its drain to end, bounded by the removal's deadline
+    /// (`Some` in a cluster); a live namespace's is a duplicate and an error at once.
+    pub(crate) async fn claim_unique_key(
+        &self,
+        unique_key: &str,
+    ) -> std::result::Result<(), String> {
+        loop {
+            let holder = self
+                .namespaces_by_unique_key
+                .borrow()
+                .get(unique_key)
+                .cloned();
+            match holder {
+                None => return Ok(()),
+                Some(UniqueKeyHolder::Live(_)) => {
+                    return Err(format!(
+                        "A Durable Object namespace with the uniqueKey \"{unique_key}\" is \
+                         already loaded."
+                    ));
+                }
+                Some(UniqueKeyHolder::Releasing { released, deadline }) => {
+                    let wait = released.notified();
+                    let timed_out = if let Some(deadline) = deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        remaining.is_zero() || tokio::time::timeout(remaining, wait).await.is_err()
+                    } else {
+                        wait.await;
+                        false
+                    };
+                    if timed_out {
+                        return Err(format!(
+                            "A Durable Object namespace with the uniqueKey \"{unique_key}\" is \
+                             still being handed off by a removed Worker."
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Registers `worker`'s durable namespaces by `uniqueKey`: a persisted actor stub
@@ -784,22 +833,53 @@ impl Server {
         for (_, namespace) in worker.namespaces() {
             let key = namespace.unique_key().map(str::to_owned);
             if let Some(key) = key {
-                registry.insert(key, namespace);
+                registry.insert(key, UniqueKeyHolder::Live(namespace));
             }
         }
     }
 
-    /// Forgets the namespaces of `worker`, which the admin channel removes: another Worker may
-    /// take their unique keys, and their names.
-    pub(crate) fn forget_namespaces(&self, worker: &WorkerService) {
-        let namespaces = worker.namespaces();
-        self.namespaces_by_unique_key
-            .borrow_mut()
-            .retain(|_, registered| {
-                !namespaces
-                    .iter()
-                    .any(|(_, namespace)| Rc::ptr_eq(namespace, registered))
-            });
+    /// Marks `worker`'s namespaces releasing, which the admin channel removes: from now on a new
+    /// Worker's namespace with one of their `uniqueKey`s waits until the removal's drain ends
+    /// (`finish_removing`), which a deadline (the handoff's, in a cluster) bounds.
+    pub(crate) fn begin_releasing(&self, worker: &WorkerService, deadline: Option<Instant>) {
+        let mut registry = self.namespaces_by_unique_key.borrow_mut();
+        for (_, namespace) in worker.namespaces() {
+            let Some(key) = namespace.unique_key() else {
+                continue;
+            };
+            registry.insert(
+                key.to_owned(),
+                UniqueKeyHolder::Releasing {
+                    released: Rc::new(tokio::sync::Notify::new()),
+                    deadline,
+                },
+            );
+        }
+    }
+
+    /// Frees the `uniqueKey`s of `worker`'s namespaces, unlinked after its removal drain ended,
+    /// and wakes the adds waiting for them.
+    pub(crate) fn finish_removing(&self, worker: &WorkerService) {
+        // This node's alarms for the removed namespaces go first: whoever adds one next (here)
+        // adopts them from the bucket.
+        if let Some(node) = self.cluster.clone() {
+            for (_, namespace) in worker.namespaces() {
+                if let Some(key) = namespace.unique_key()
+                    && namespace.cluster().is_some()
+                {
+                    node.forget_alarms(key);
+                }
+            }
+        }
+        let mut registry = self.namespaces_by_unique_key.borrow_mut();
+        for (_, namespace) in worker.namespaces() {
+            let Some(key) = namespace.unique_key() else {
+                continue;
+            };
+            if let Some(UniqueKeyHolder::Releasing { released, .. }) = registry.remove(key) {
+                released.notify_waiters();
+            }
+        }
     }
 
     /// Whether `name` is a disk service this instance can write to: where an added Worker's
@@ -1328,7 +1408,7 @@ fn init_workflows(
     actor_configs: &ActorConfigs,
     report: &Reporter,
     cluster: Option<&Rc<ClusterNode>>,
-    namespaces_by_unique_key: &mut HashMap<String, Rc<ActorNamespace>>,
+    namespaces_by_unique_key: &mut HashMap<String, UniqueKeyHolder>,
 ) -> Result<()> {
     for service_conf in config.get_services().map_err(capnp_error)? {
         let name = text(service_conf.get_name())?;
@@ -1363,7 +1443,7 @@ fn init_service_workflows(
     actor_configs: &ActorConfigs,
     report: &Reporter,
     cluster: Option<&Rc<ClusterNode>>,
-    namespaces_by_unique_key: &mut HashMap<String, Rc<ActorNamespace>>,
+    namespaces_by_unique_key: &mut HashMap<String, UniqueKeyHolder>,
 ) -> Result<()> {
     let Some(Service::Worker(app)) = services.get(name) else {
         report.service_error(
@@ -1384,7 +1464,7 @@ fn init_service_workflows(
             continue;
         };
         if let Some(namespace) = engine.init_workflow(workflow, key, config, cluster)? {
-            namespaces_by_unique_key.insert(key.clone(), namespace);
+            namespaces_by_unique_key.insert(key.clone(), UniqueKeyHolder::Live(namespace));
         }
     }
     Ok(())
@@ -1805,7 +1885,7 @@ impl Server {
 
         // Second pass: the services.
         let mut services = Services::default();
-        let mut namespaces_by_unique_key = HashMap::new();
+        let mut namespaces_by_unique_key: HashMap<String, UniqueKeyHolder> = HashMap::new();
         let service_confs = config.get_services().map_err(capnp_error)?;
         for (index, service_conf) in (0..).zip(service_confs) {
             let name = text(service_conf.get_name())?;
@@ -1829,7 +1909,8 @@ impl Server {
             if let Service::Worker(worker) = &service {
                 for (_, namespace) in worker.namespaces() {
                     if let Some(unique_key) = namespace.unique_key() {
-                        namespaces_by_unique_key.insert(unique_key.to_owned(), namespace);
+                        namespaces_by_unique_key
+                            .insert(unique_key.to_owned(), UniqueKeyHolder::Live(namespace));
                     }
                 }
             }
@@ -1873,8 +1954,10 @@ impl Server {
             &mut namespaces_by_unique_key,
         )?;
         if let Some(cluster) = &cluster {
-            for namespace in namespaces_by_unique_key.values() {
-                namespace.set_cluster(Rc::clone(cluster));
+            for holder in namespaces_by_unique_key.values() {
+                if let UniqueKeyHolder::Live(namespace) = holder {
+                    namespace.set_cluster(Rc::clone(cluster));
+                }
             }
         }
         let node = cluster.as_ref();
@@ -2339,17 +2422,15 @@ impl ServerHandle {
         persistent: bool,
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
-        let namespace = server
-            .namespaces_by_unique_key
-            .borrow()
-            .get(unique_key)
-            .cloned()
-            .ok_or_else(|| {
-                kj::failed!(
+        let namespace = match server.namespaces_by_unique_key.borrow().get(unique_key) {
+            Some(UniqueKeyHolder::Live(namespace)) => Rc::clone(namespace),
+            _ => {
+                return Err(kj::failed!(
                     "couldn't deserialize actor stub pointing at unknown namespace; namespaceKey = \
                  {unique_key}"
-                )
-            })?;
+                ));
+            }
+        };
         Ok(SubrequestChannel::new(namespace.channel(id, persistent)))
     }
 

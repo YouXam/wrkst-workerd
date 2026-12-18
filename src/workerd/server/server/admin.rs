@@ -306,11 +306,10 @@ impl Server {
             let ActorConfig::Durable { unique_key, .. } = config else {
                 continue;
             };
-            if self.has_unique_key(unique_key) {
-                return Ok(AddWorkerOutcome::error(format!(
-                    "A Durable Object namespace with the uniqueKey \"{unique_key}\" is already \
-                     loaded."
-                )));
+            // A key a removed Worker's namespace still holds waits for its handoff to complete,
+            // bounded by the removal's stop timeout.
+            if let Err(message) = self.claim_unique_key(unique_key).await {
+                return Ok(AddWorkerOutcome::error(message));
             }
         }
         if let Some(disk) = durable_object_disk(conf)
@@ -364,8 +363,25 @@ impl Server {
         }
 
         self.register_namespaces(&worker);
+        self.adopt_worker_alarms(&worker).await;
         self.admin().record_added(service_name, digest);
         Ok(AddWorkerOutcome::added())
+    }
+
+    /// Whoever serves a namespace now schedules its alarms: entries in the index left by an
+    /// earlier holder (a removed Worker, on this instance or another) move here and arm the
+    /// namespace's storage.
+    async fn adopt_worker_alarms(&self, worker: &WorkerService) {
+        let Some(node) = self.cluster().cloned() else {
+            return;
+        };
+        for (_, namespace) in worker.namespaces() {
+            if let Some(unique_key) = namespace.unique_key()
+                && namespace.cluster().is_some()
+            {
+                node.adopt_alarms(unique_key, &namespace).await;
+            }
+        }
     }
 }
 
@@ -433,32 +449,51 @@ impl Server {
             ));
         };
         self.admin().forget(&service_name);
-        self.forget_namespaces(worker);
+        let namespaces: Vec<_> = worker
+            .namespaces()
+            .into_iter()
+            .map(|(_, namespace)| namespace)
+            .collect();
+        let handoff = self.cluster().map(|node| {
+            let clustered: Vec<_> = namespaces
+                .iter()
+                .filter(|namespace| namespace.cluster().is_some())
+                .cloned()
+                .collect();
+            (node.handoff_deadlines(), clustered)
+        });
+        for namespace in &namespaces {
+            namespace.begin_removal();
+        }
+        // The whole handoff, bound by the stop timeout: an add waiting for the keys gives up past
+        // it rather than hold the admin queue.
+        self.begin_releasing(
+            worker,
+            handoff.as_ref().map(|(deadlines, _)| deadlines.stop),
+        );
         worker.begin_removal();
-        self.drain_removed_worker(Rc::clone(worker));
+        self.drain_removed_worker(Rc::clone(worker), handoff);
         Ok(RemoveWorkerOutcome::removed())
     }
 
-    /// Waits, in the background, for the removed `worker`'s requests and `waitUntil()` tasks to
-    /// finish, hands off the clustered objects it leads, then unlinks it: its channels (and the
-    /// references to the graph) go, and the worker is destroyed. Cancelled by the server's
-    /// teardown, the wait still unlinks.
-    fn drain_removed_worker(self: &Rc<Self>, worker: Rc<WorkerService>) {
-        // A clustered worker's objects are this instance's to lead; released before it goes, they
-        // are peers' now, where a leader record outliving the worker would send their requests to
-        // an instance that cannot serve them until its lease expires.
-        let handoff = self.cluster().map(|node| {
-            let namespaces: Vec<_> = worker
-                .namespaces()
-                .into_iter()
-                .map(|(_, namespace)| namespace)
-                .filter(|namespace| namespace.cluster().is_some())
-                .collect();
-            (node.handoff_deadlines(), namespaces)
-        });
+    /// Hands off the clustered objects the removed `worker` leads and waits, in the background,
+    /// for what it still runs to finish, then unlinks it: its channels (and the references to
+    /// the graph) go, the worker is destroyed, and its `uniqueKey`s are free. The handoff starts
+    /// at once, bounded by the stop's deadlines: it closes the objects' WebSockets (1001) and
+    /// aborts what they still run, so a request that never ends (an open WebSocket) does not
+    /// hold the handoff or a peer's takeover back. Cancelled by the server's teardown, the wait
+    /// still unlinks.
+    fn drain_removed_worker(
+        self: &Rc<Self>,
+        worker: Rc<WorkerService>,
+        handoff: Option<(crate::cluster::Deadlines, Vec<Rc<actor::ActorNamespace>>)>,
+    ) {
         // The guard is made before the task is spawned: a cancelled task may never be polled,
         // and the worker still unlinks.
-        let unlink = UnlinkOnDrop(Rc::clone(&worker));
+        let unlink = UnlinkOnDrop {
+            worker: Rc::clone(&worker),
+            server: Rc::downgrade(self),
+        };
         // Weak: a task of the factory's task set must not be what keeps the server, and so the
         // factory, alive.
         let factory = Rc::downgrade(self.factory());
@@ -469,23 +504,27 @@ impl Server {
             let _finished = finished;
             // Requests can start `waitUntil()` tasks, and those can start requests (loopback
             // bindings, tails), so both must be seen empty at once.
-            loop {
-                while worker.has_active_requests() {
-                    worker.requests_empty().await;
+            let requests = async {
+                loop {
+                    while worker.has_active_requests() {
+                        worker.requests_empty().await;
+                    }
+                    if let Err(error) = worker.wait_until_tasks_empty().await {
+                        // The drain must not take the server down: report and unlink.
+                        tracing::error!("removed worker drain failed: {}", error.description());
+                        break;
+                    }
+                    if !worker.has_active_requests() && !worker.has_wait_until_tasks() {
+                        break;
+                    }
                 }
-                if let Err(error) = worker.wait_until_tasks_empty().await {
-                    // The drain must not take the server down: report and unlink.
-                    tracing::error!("removed worker drain failed: {}", error.description());
-                    break;
+            };
+            match handoff {
+                Some((deadlines, namespaces)) if !namespaces.is_empty() => {
+                    futures::future::join(requests, actor::hand_off_all(&namespaces, deadlines))
+                        .await;
                 }
-                if !worker.has_active_requests() && !worker.has_wait_until_tasks() {
-                    break;
-                }
-            }
-            if let Some((deadlines, namespaces)) = handoff
-                && !namespaces.is_empty()
-            {
-                actor::hand_off_all(&namespaces, deadlines).await;
+                _ => requests.await,
             }
             // A turn of its own, so the teardown cannot run inside the turn that finished the
             // worker's last request.
@@ -521,12 +560,19 @@ impl Drop for DoneOnDrop {
     }
 }
 
-/// Unlinks the worker when it drops, however the removal drain ends.
-struct UnlinkOnDrop(Rc<WorkerService>);
+/// Unlinks the worker when it drops, however the removal drain ends, and frees its `uniqueKey`s
+/// (after forgetting this node's alarms for its namespaces).
+struct UnlinkOnDrop {
+    worker: Rc<WorkerService>,
+    server: Weak<Server>,
+}
 
 impl Drop for UnlinkOnDrop {
     fn drop(&mut self) {
-        self.0.unlink();
+        if let Some(server) = self.server.upgrade() {
+            server.finish_removing(&self.worker);
+        }
+        self.worker.unlink();
     }
 }
 

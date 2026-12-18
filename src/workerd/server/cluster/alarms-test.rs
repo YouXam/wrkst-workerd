@@ -198,6 +198,75 @@ fn survivors_split_a_dead_nodes_alarms() {
     });
 }
 
+#[test]
+fn adopting_a_namespace_brings_its_entries_from_any_node() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let old = Index::new(bucket.clone(), "n1", 0, 0);
+        old.arm("ns", "a", Some("room"), Some(50)).await.unwrap();
+        old.arm("other", "b", None, Some(60)).await.unwrap();
+        let stale = Index::new(bucket.clone(), "n3", 0, 0);
+        stale.arm("ns", "a", Some("room"), Some(90)).await.unwrap();
+        let here = Index::new(bucket.clone(), "n2", 0, 0);
+        let mut adopted = Vec::new();
+        here.adopt_namespace("ns", |a| adopted.push(a)).await;
+        assert_eq!(
+            adopted,
+            [Adopted {
+                namespace: "ns".into(),
+                actor: "a".into(),
+                name: Some("room".into()),
+                at_ms: 50,
+            }]
+        );
+        // Moved here, the later duplicate gone, the other namespace untouched.
+        assert_eq!(listed(&alarms, "n2").await, [at(50, "a")]);
+        assert_eq!(listed(&alarms, "n3").await, []);
+        assert_eq!(listed(&alarms, "n1").await, [at(60, "b")]);
+        here.tidy().await;
+        assert_eq!(listed(&alarms, "n2").await, [at(50, "a")]);
+    });
+}
+
+#[test]
+fn adopting_its_own_namespace_keeps_the_entry() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let index = Index::new(bucket, "n1", 0, 0);
+        index.arm("ns", "a", Some("room"), Some(50)).await.unwrap();
+        let mut adopted = Vec::new();
+        index.adopt_namespace("ns", |a| adopted.push(a)).await;
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].at_ms, 50);
+        assert_eq!(listed(&alarms, "n1").await, [at(50, "a")]);
+        index.tidy().await;
+        assert_eq!(listed(&alarms, "n1").await, [at(50, "a")]);
+    });
+}
+
+#[test]
+fn forgetting_a_namespace_leaves_its_entries_for_the_next_holder() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let index = Index::new(bucket.clone(), "n1", 0, 0);
+        index.arm("ns", "a", Some("room"), Some(50)).await.unwrap();
+        index.arm("other", "b", None, Some(60)).await.unwrap();
+        index.forget_namespace("ns");
+        assert!(!index.armed.borrow().keys().any(|(ns, _)| ns == "ns"));
+        index.tidy().await;
+        assert_eq!(listed(&alarms, "n1").await, [at(50, "a"), at(60, "b")]);
+        // The next holder on this node keeps the entry and schedules it.
+        let mut adopted = Vec::new();
+        index.adopt_namespace("ns", |a| adopted.push(a)).await;
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].at_ms, 50);
+        assert_eq!(listed(&alarms, "n1").await, [at(50, "a"), at(60, "b")]);
+    });
+}
+
 /// The memory store, but `alarms/d/` DELETEs fail while `fail` is set, and
 /// every PUT while `fail_puts` is.
 #[derive(Default)]
