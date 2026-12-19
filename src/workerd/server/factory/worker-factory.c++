@@ -198,6 +198,16 @@ kj::Rc<IoChannelFactory::SubrequestChannel> WorkerFactory::resolveEntrypoint(
       toRust(serviceName), toRust(entrypoint), toOwn(kj::mv(props)), persistent.toBool()));
 }
 
+kj::Rc<IoChannelFactory::SubrequestChannel> WorkerFactory::resolveEntrypointAt(
+    kj::Maybe<kj::StringPtr> clusterAddress,
+    kj::StringPtr serviceName,
+    kj::Maybe<kj::StringPtr> entrypoint,
+    Frankenvalue props,
+    Persistent persistent) {
+  return subrequest_channel_into_kj(impl->getServer().resolve_entrypoint_at(toRust(clusterAddress),
+      toRust(serviceName), toRust(entrypoint), toOwn(kj::mv(props)), persistent.toBool()));
+}
+
 kj::Rc<IoChannelFactory::ActorClassChannel> WorkerFactory::resolveActorClass(
     kj::StringPtr serviceName,
     kj::Maybe<kj::StringPtr> entrypoint,
@@ -215,6 +225,21 @@ kj::Rc<IoChannelFactory::ActorChannel> WorkerFactory::resolveActor(kj::StringPtr
       normalizeActorId(ActorIdFactoryImpl(namespaceKey).idFromRaw(id, name.clone())));
   return subrequest_channel_into_kj(
       impl->getServer().resolve_actor(toRust(namespaceKey), kj::mv(idObj), persistent.toBool()));
+}
+
+kj::Rc<IoChannelFactory::ActorChannel> WorkerFactory::resolveActorAt(
+    kj::Maybe<kj::StringPtr> clusterAddress,
+    kj::Maybe<kj::StringPtr> service,
+    kj::Maybe<kj::StringPtr> className,
+    kj::StringPtr namespaceKey,
+    kj::ArrayPtr<const byte> id,
+    kj::Maybe<kj::StringPtr> name,
+    Persistent persistent) {
+  auto idObj = kj::heap<ActorIdHandle>(
+      normalizeActorId(ActorIdFactoryImpl(namespaceKey).idFromRaw(id, name.clone())));
+  return subrequest_channel_into_kj(
+      impl->getServer().resolve_actor_at(toRust(clusterAddress), toRust(service), toRust(className),
+          toRust(namespaceKey), kj::mv(idObj), persistent.toBool()));
 }
 
 ::rust::Slice<const uint8_t> factory_config(const WorkerFactory& factory) {
@@ -239,11 +264,13 @@ kj::Own<PendingToken> factory_encode_subrequest_token(const WorkerFactory& facto
     kj::Maybe<::rust::Str> entrypoint,
     kj::Maybe<const Frankenvalue&> props,
     bool persistent,
-    TokenUsage usage) {
+    TokenUsage usage,
+    kj::Maybe<::rust::Str> clusterAddress) {
   auto service = kj::str(serviceName);
   auto ep = toKj(entrypoint);
+  auto address = toKj(clusterAddress);
   return kj::heap<PendingToken>(factory.getImpl().channelTokenHandler.encodeSubrequestChannelToken(
-      usage, service, ep, propsRef(props), Persistent(persistent)));
+      usage, service, ep, propsRef(props), Persistent(persistent), address));
 }
 
 kj::Own<PendingToken> factory_encode_actor_class_token(const WorkerFactory& factory,
@@ -262,13 +289,20 @@ kj::Own<PendingToken> factory_encode_actor_token(const WorkerFactory& factory,
     ::rust::Str uniqueKey,
     const ActorIdHandle& id,
     bool persistent,
-    TokenUsage usage) {
+    TokenUsage usage,
+    kj::Maybe<::rust::Str> clusterAddress,
+    kj::Maybe<::rust::Str> service,
+    kj::Maybe<::rust::Str> className) {
   auto& abstractId = *KJ_REQUIRE_NONNULL(
       id.tryGet<kj::Own<ActorIdFactory::ActorId>>(), "only durable actors have channel tokens");
   auto& idImpl =
       KJ_ASSERT_NONNULL(kj::tryDowncast<const ActorIdFactoryImpl::ActorIdImpl>(abstractId));
-  return kj::heap<PendingToken>(factory.getImpl().channelTokenHandler.encodeActorChannelToken(
-      usage, kj::str(uniqueKey), idImpl.getRaw(), idImpl.getName(), Persistent(persistent)));
+  auto address = toKj(clusterAddress);
+  auto svc = toKj(service);
+  auto cls = toKj(className);
+  return kj::heap<PendingToken>(
+      factory.getImpl().channelTokenHandler.encodeActorChannelToken(usage, kj::str(uniqueKey),
+          idImpl.getRaw(), idImpl.getName(), Persistent(persistent), address, svc, cls));
 }
 
 void factory_set_server(const WorkerFactory& factory, ::rust::Box<ServerHandle> server) {

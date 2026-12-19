@@ -1146,11 +1146,24 @@ interface WorkerdDebugPort {
   #
   # This interface is subject to change. It is intended for use by miniflare.
 
-  getEntrypoint @0 (service :Text, entrypoint :Text, props :Frankenvalue)
+  getEntrypoint @0 (service :Text, entrypoint :Text, props :Frankenvalue,
+                    fromPersistentStub :Bool)
               -> (entrypoint :WorkerdBootstrap);
   # Get direct access to a stateless entrypoint.
+  # `fromPersistentStub` is true when the caller's channel may be stored (a restored persistent
+  # stub), so the target verifies it still allows persistent stubs, as `startEvent` does.
 
-  getActor @1 (service :Text, entrypoint :Text, actorId :Text) -> (actor :WorkerdBootstrap);
+  getActor @1 (service :Text, entrypoint :Text, actorId :Text, routed :Bool)
+              -> (actor :WorkerdBootstrap);
   # Get an actor (Durable Object) stub.
   # The actorId should be a hex string for Durable Objects or a plain string for ephemeral actors.
+  # `routed` is true when a cluster instance is routing a request to the actor's leader (the
+  # leader record named this instance), not binding to the actor through a target address: a
+  # service this instance no longer has is then answered as moved, so the router drops its route
+  # and retries.
+
+  describeActorNamespace @2 (service :Text, className :Text)
+      -> (durable :Bool, uniqueKey :Text);
+  # Describes a Durable Object class's namespace, for a binding in another instance: whether it is
+  # durable, and its uniqueKey. Fails when the service or class is not there.
 }

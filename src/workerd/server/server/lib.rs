@@ -27,6 +27,7 @@ pub mod loader;
 pub mod log;
 pub mod process;
 pub mod pyodide;
+pub mod remote;
 pub mod run;
 pub mod services;
 pub mod tasks;

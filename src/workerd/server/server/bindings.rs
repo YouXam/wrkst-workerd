@@ -41,6 +41,9 @@ pub struct Designator {
     pub entrypoint: Option<String>,
     /// `props.json`; none for `props.empty`.
     pub props_json: Option<String>,
+    /// In cluster mode, the address of the instance serving the target; none for a service of
+    /// this instance.
+    pub cluster_address: Option<String>,
     /// The prefix of the errors the link stage reports for this channel:
     /// `Worker "<worker>"'s binding "<binding>"`.
     pub error_context: String,
@@ -59,6 +62,12 @@ impl Designator {
         } else {
             None
         };
+        let cluster_address = if reader.has_cluster_address() {
+            let address = reader.get_cluster_address()?.to_string()?;
+            (!address.is_empty()).then_some(address)
+        } else {
+            None
+        };
         let props_json = match reader.get_props().which() {
             Ok(service_designator::props::Which::Empty(())) => None,
             Ok(service_designator::props::Which::Json(json)) => Some(json?.to_string()?),
@@ -74,6 +83,7 @@ impl Designator {
             service,
             entrypoint,
             props_json,
+            cluster_address,
             error_context,
         })
     }
@@ -85,7 +95,21 @@ impl Designator {
 pub struct ActorDesignator {
     pub service: Option<String>,
     pub class_name: String,
+    /// In cluster mode, the address of the instance serving the class's namespace.
+    pub cluster_address: Option<String>,
+    /// For a remote binding, the target namespace's uniqueKey; none for an ephemeral namespace.
+    pub remote_unique_key: Option<String>,
 }
+
+/// A remote Durable Object namespace, as the target instance describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteNamespaceConfig {
+    Durable { unique_key: String },
+    Ephemeral,
+}
+
+/// Remote namespaces by `(service, className)`, for compiling a Worker's bindings to them.
+pub type RemoteNamespaceConfigs = HashMap<(String, String), RemoteNamespaceConfig>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerLoaderDesignator {
@@ -148,6 +172,10 @@ pub struct CompiledBindings {
     pub actor_classes: Vec<Designator>,
     /// Worker-loader channels, indexed by channel number.
     pub worker_loaders: Vec<WorkerLoaderDesignator>,
+    /// Service binding names (top-level) and their index in `subrequest`.
+    pub service_bindings: HashMap<String, u32>,
+    /// Durable Object namespace binding names (top-level) and their index in `actors`.
+    pub actor_bindings: HashMap<String, usize>,
     pub has_debug_port: bool,
     /// Config errors, without the `service <name>: ` prefix (the caller adds it).
     pub errors: Vec<String>,
@@ -189,6 +217,7 @@ pub fn compile_bindings(
     worker: worker::Reader<'_>,
     actor_configs: &ActorConfigs,
     local_actor_configs: &ActorConfigMap,
+    remote_actor_configs: &RemoteNamespaceConfigs,
     experimental: bool,
 ) -> capnp::Result<CompiledBindings> {
     let mut compiler = Compiler {
@@ -196,7 +225,9 @@ pub fn compile_bindings(
         service_worker_script: worker.has_service_worker_script(),
         actor_configs,
         local_actor_configs,
+        remote_actor_configs,
         experimental,
+        depth: 0,
         out: CompiledBindings::default(),
     };
     let mut globals = Vec::new();
@@ -353,7 +384,10 @@ struct Compiler<'a> {
     service_worker_script: bool,
     actor_configs: &'a ActorConfigs,
     local_actor_configs: &'a ActorConfigMap,
+    remote_actor_configs: &'a RemoteNamespaceConfigs,
     experimental: bool,
+    /// How many wrapped bindings deep the binding being compiled is.
+    depth: usize,
     out: CompiledBindings,
 }
 
@@ -419,10 +453,14 @@ impl Compiler<'_> {
             Which::CryptoKey(key) => return self.crypto_key(name, key?, global.init_crypto_key()),
             Which::Service(designator) => {
                 let channel = self.subrequest_channel(designator?, error_context)?;
+                if self.depth == 0 {
+                    let index = channel - SPECIAL_SUBREQUEST_CHANNEL_COUNT;
+                    self.out.service_bindings.insert(name.to_owned(), index);
+                }
                 global.set_fetcher(channel);
             }
             Which::DurableObjectNamespace(designator) => {
-                return self.actor_namespace(designator?, &error_context, global);
+                return self.actor_namespace(designator?, name, &error_context, global);
             }
             Which::KvNamespace(designator) => {
                 let channel = self.subrequest_channel(designator?, error_context)?;
@@ -505,12 +543,21 @@ impl Compiler<'_> {
         global: global::Builder<'_>,
     ) -> capnp::Result<bool> {
         let mut inner = Vec::new();
+        self.depth += 1;
         for binding in wrapped.get_inner_bindings()? {
-            match self.global(binding)? {
-                Some(global) => inner.push(global),
-                None => return Ok(false),
+            match self.global(binding) {
+                Ok(Some(global)) => inner.push(global),
+                Ok(None) => {
+                    self.depth -= 1;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    self.depth -= 1;
+                    return Err(error);
+                }
             }
         }
+        self.depth -= 1;
         let mut out = global.init_wrapped();
         out.set_module_name(wrapped.get_module_name()?);
         out.set_entrypoint(wrapped.get_entrypoint()?);
@@ -621,9 +668,14 @@ impl Compiler<'_> {
 
     /// Writes a Durable Object namespace binding, taking the next actor channel, when the class
     /// has a namespace; reports the error otherwise.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "local and remote namespaces, one path each"
+    )]
     fn actor_namespace(
         &mut self,
         designator: binding::durable_object_namespace_designator::Reader<'_>,
+        binding_name: &str,
         error_context: &str,
         mut global: global::Builder<'_>,
     ) -> capnp::Result<bool> {
@@ -633,6 +685,61 @@ impl Compiler<'_> {
         } else {
             None
         };
+        let cluster_address = if designator.has_cluster_address() {
+            let address = designator.get_cluster_address()?.to_str()?;
+            (!address.is_empty()).then_some(address.to_owned())
+        } else {
+            None
+        };
+        if let Some(cluster_address) = cluster_address {
+            let Some(service_name) = service else {
+                self.error(format!(
+                    "{error_context} has a clusterAddress but no serviceName: a remote Durable \
+                     Object namespace binding must name the service whose class it binds."
+                ));
+                return Ok(false);
+            };
+            let Some(config) = self
+                .remote_actor_configs
+                .get(&(service_name.to_owned(), class_name.to_owned()))
+                .cloned()
+            else {
+                self.error(format!(
+                    "{error_context} refers to Durable Object namespace \"{class_name}\" in \
+                     service \"{service_name}\" on another instance, which could not be \
+                     described; the target instance, service or class was not reachable when this \
+                     Worker was added."
+                ));
+                return Ok(false);
+            };
+            let channel = len_u32(&self.out.actors);
+            let remote_unique_key = match &config {
+                RemoteNamespaceConfig::Durable { unique_key } => Some(unique_key.clone()),
+                RemoteNamespaceConfig::Ephemeral => None,
+            };
+            self.out.actors.push(ActorDesignator {
+                service: Some(service_name.to_owned()),
+                class_name: class_name.to_owned(),
+                cluster_address: Some(cluster_address),
+                remote_unique_key,
+            });
+            if self.depth == 0 {
+                self.out
+                    .actor_bindings
+                    .insert(binding_name.to_owned(), channel as usize);
+            }
+            match config {
+                RemoteNamespaceConfig::Durable { unique_key } => {
+                    let mut namespace = global.init_durable_actor_namespace();
+                    namespace.set_actor_channel(channel);
+                    namespace.set_unique_key(unique_key.as_str());
+                }
+                RemoteNamespaceConfig::Ephemeral => {
+                    global.set_ephemeral_actor_namespace(channel);
+                }
+            }
+            return Ok(true);
+        }
         let actor_configs = self.actor_configs;
         let config = if let Some(service) = service {
             let Some(classes) = actor_configs.get(service) else {
@@ -671,7 +778,14 @@ impl Compiler<'_> {
         self.out.actors.push(ActorDesignator {
             service: service.map(str::to_owned),
             class_name: class_name.to_owned(),
+            cluster_address: None,
+            remote_unique_key: None,
         });
+        if self.depth == 0 {
+            self.out
+                .actor_bindings
+                .insert(binding_name.to_owned(), channel as usize);
+        }
         match config {
             ActorConfig::Durable { unique_key, .. } => {
                 let mut namespace = global.init_durable_actor_namespace();

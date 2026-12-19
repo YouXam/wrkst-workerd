@@ -73,6 +73,10 @@ struct ChannelToken {
       # class channels this must be a `DurableObject` implementation.
 
       props @3 :Frankenvalue;
+
+      clusterAddress @11 :Text;
+      # In cluster mode, the cluster address of the instance the service is reached through; absent
+      # for a service of the decoding instance.
     }
 
     actor :group {
@@ -90,6 +94,12 @@ struct ChannelToken {
 
       name @6 :Text;
       # Name, if known, otherwise null.
+
+      clusterAddress @12 :Text;
+      # In cluster mode, the cluster address of the instance that serves `service`, or of the
+      # decoding instance when empty; the target is then found by `service` and `className`.
+      service @13 :Text;
+      className @14 :Text;
     }
 
     restored :group {

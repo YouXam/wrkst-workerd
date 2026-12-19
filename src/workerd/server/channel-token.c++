@@ -74,7 +74,8 @@ kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> ChannelTokenHandler::
         kj::StringPtr serviceName,
         kj::Maybe<kj::StringPtr> entrypoint,
         Frankenvalue& props,
-        Persistent persistent) {
+        Persistent persistent,
+        kj::Maybe<kj::StringPtr> clusterAddress) {
   requireStorable(usage, persistent);
 
   auto message = kj::heap<capnp::MallocMessageBuilder>(128);
@@ -89,6 +90,10 @@ kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> ChannelTokenHandler::
 
   KJ_IF_SOME(e, entrypoint) {
     service.setEntrypoint(e);
+  }
+
+  KJ_IF_SOME(address, clusterAddress) {
+    service.setClusterAddress(address);
   }
 
   encodeFrankenvalue(usage, props, service.initProps(), promises);
@@ -224,9 +229,10 @@ kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> ChannelTokenHandler::
         kj::StringPtr serviceName,
         kj::Maybe<kj::StringPtr> entrypoint,
         Frankenvalue& props,
-        Persistent persistent) {
-  return encodeChannelTokenImpl(
-      ChannelToken::Type::SUBREQUEST, usage, serviceName, entrypoint, props, persistent);
+        Persistent persistent,
+        kj::Maybe<kj::StringPtr> clusterAddress) {
+  return encodeChannelTokenImpl(ChannelToken::Type::SUBREQUEST, usage, serviceName, entrypoint,
+      props, persistent, clusterAddress);
 }
 
 kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> ChannelTokenHandler::
@@ -236,7 +242,7 @@ kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> ChannelTokenHandler::
         Frankenvalue& props,
         Persistent persistent) {
   return encodeChannelTokenImpl(
-      ChannelToken::Type::ACTOR_CLASS, usage, serviceName, entrypoint, props, persistent);
+      ChannelToken::Type::ACTOR_CLASS, usage, serviceName, entrypoint, props, persistent, kj::none);
 }
 
 kj::Array<byte> ChannelTokenHandler::encodeActorChannelToken(
@@ -244,7 +250,10 @@ kj::Array<byte> ChannelTokenHandler::encodeActorChannelToken(
     kj::StringPtr namespaceKey,
     kj::ArrayPtr<const byte> id,
     kj::Maybe<kj::StringPtr> name,
-    Persistent persistent) {
+    Persistent persistent,
+    kj::Maybe<kj::StringPtr> clusterAddress,
+    kj::Maybe<kj::StringPtr> service,
+    kj::Maybe<kj::StringPtr> className) {
   requireStorable(usage, persistent);
 
   capnp::word scratch[128]{};
@@ -258,6 +267,15 @@ kj::Array<byte> ChannelTokenHandler::encodeActorChannelToken(
   actor.setId(id);
   KJ_IF_SOME(n, name) {
     actor.setName(n);
+  }
+  KJ_IF_SOME(address, clusterAddress) {
+    actor.setClusterAddress(address);
+  }
+  KJ_IF_SOME(s, service) {
+    actor.setService(s);
+  }
+  KJ_IF_SOME(c, className) {
+    actor.setClassName(c);
   }
 
   return serializeTokenImpl(usage, message);
@@ -715,8 +733,17 @@ kj::Rc<IoChannelFactory::TokenizableChannel> ChannelTokenHandler::decodeChannelT
       //   heap string copies of the name and entrypoint which would just be thrown way immediately.
       //   Since both types happen to subclass Frankenvalue::CapTableEntry, we just make the resolver
       //   call here, return either type, and let the caller downcast to the right type.
+      kj::Maybe<kj::StringPtr> clusterAddress;
+      if (service.hasClusterAddress()) {
+        clusterAddress = service.getClusterAddress();
+      }
+
       switch (type) {
         case ChannelToken::Type::SUBREQUEST:
+          if (clusterAddress != kj::none && service.getClusterAddress().size() > 0) {
+            return resolver.resolveEntrypointAt(
+                clusterAddress, service.getName(), entrypoint, kj::mv(props), persistent);
+          }
           return resolver.resolveEntrypoint(
               service.getName(), entrypoint, kj::mv(props), persistent);
         case ChannelToken::Type::ACTOR_CLASS:
@@ -737,6 +764,15 @@ kj::Rc<IoChannelFactory::TokenizableChannel> ChannelTokenHandler::decodeChannelT
       kj::Maybe<kj::StringPtr> name;
       if (actor.hasName()) {
         name = actor.getName();
+      }
+
+      if (actor.hasClusterAddress() && actor.getClusterAddress().size() > 0) {
+        kj::Maybe<kj::StringPtr> service;
+        kj::Maybe<kj::StringPtr> className;
+        if (actor.hasService()) service = actor.getService();
+        if (actor.hasClassName()) className = actor.getClassName();
+        return resolver.resolveActorAt(actor.getClusterAddress(), service, className,
+            actor.getNamespaceKey(), actor.getId(), name, persistent);
       }
 
       return resolver.resolveActor(actor.getNamespaceKey(), actor.getId(), name, persistent);

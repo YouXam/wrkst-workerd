@@ -189,6 +189,17 @@ kj::Promise<void> WorkerdDebugPortImpl::getActor(GetActorContext context) {
   return kj::READY_NOW;
 }
 
+kj::Promise<void> WorkerdDebugPortImpl::describeActorNamespace(
+    DescribeActorNamespaceContext context) {
+  auto params = context.getParams();
+  auto desc = server->describe_debug_actor_namespace(
+      toRust(params.getService()), toRust(params.getClassName()));
+  auto results = context.initResults(capnp::MessageSize{2, 1});
+  results.setDurable(desc.durable);
+  results.setUniqueKey(kj::heapString(desc.unique_key.data(), desc.unique_key.size()));
+  return kj::READY_NOW;
+}
+
 kj::Promise<void> factory_accept_debug_port(
     const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream) {
   auto& impl = factory.getImpl();
@@ -228,6 +239,10 @@ constexpr uint8_t DISPATCH_ACCEPTED = 0;
 constexpr uint8_t DISPATCH_NOT_FOUND = 1;
 constexpr uint8_t DISPATCH_NO_HANDLER = 2;
 constexpr uint8_t DISPATCH_ERROR = 3;
+constexpr uint8_t REPOINT_OK = 0;
+constexpr uint8_t REPOINT_NOT_FOUND = 1;
+constexpr uint8_t REPOINT_NOT_REMOTE = 2;
+constexpr uint8_t REPOINT_ERROR = 3;
 
 // What a dynamically added Worker may not configure: everything whose setup the process made
 // before the admin channel could reach it.
@@ -504,6 +519,33 @@ kj::Promise<void> WorkerdAdminImpl::dispatchScheduled(DispatchScheduledContext c
   }
 }
 
+kj::Promise<void> WorkerdAdminImpl::repointBinding(RepointBindingContext context) {
+  auto params = context.getParams();
+  auto outcome = server->repoint_binding(
+      kj::StringPtr(params.getServiceName()).as<kj_rs::RustCopyUncheckedUtf8>(),
+      kj::StringPtr(params.getBindingName()).as<kj_rs::RustCopyUncheckedUtf8>(),
+      kj::StringPtr(params.getTargetService()).as<kj_rs::RustCopyUncheckedUtf8>(),
+      kj::StringPtr(params.getAddress()).as<kj_rs::RustCopyUncheckedUtf8>());
+  auto result = context.getResults().initResult();
+  switch (outcome.status) {
+    case REPOINT_OK:
+      result.setOk();
+      break;
+    case REPOINT_NOT_FOUND:
+      result.setNotFound();
+      break;
+    case REPOINT_NOT_REMOTE:
+      result.setNotRemote();
+      break;
+    case REPOINT_ERROR:
+      result.setError(kj::heapString(outcome.message.data(), outcome.message.size()));
+      break;
+    default:
+      KJ_FAIL_REQUIRE("the server answered an unknown repointBinding status", outcome.status);
+  }
+  return kj::READY_NOW;
+}
+
 ScheduledCompletionImpl::ScheduledCompletionImpl(::rust::Box<ScheduledCompletion> completion)
     : completion(kj::mv(completion)) {}
 
@@ -542,18 +584,35 @@ class ClusterPeerPortImpl final: public rpc::WorkerdDebugPort::Server {
 
   kj::Promise<void> getActor(GetActorContext context) override {
     auto params = context.getParams();
-    auto target = subrequest_channel_into_kj(server->resolve_peer_actor(*session,
-        toRust(params.getService()), toRust(params.getEntrypoint()), toRust(params.getActorId())));
+    auto target =
+        subrequest_channel_into_kj(server->resolve_peer_actor(*session, toRust(params.getService()),
+            toRust(params.getEntrypoint()), toRust(params.getActorId()), params.getRouted()));
     context.initResults(capnp::MessageSize{4, 1})
         .setActor(kj::heap<WorkerdBootstrapImpl>(kj::mv(target), httpOverCapnpFactory));
     return kj::READY_NOW;
   }
 
   kj::Promise<void> getEntrypoint(GetEntrypointContext context) override {
+    auto params = context.getParams();
+    kj::Maybe<kj::Own<Frankenvalue>> props;
+    if (params.hasProps()) props = toOwn(Frankenvalue::fromCapnp(params.getProps()));
+    kj::Maybe<kj::StringPtr> entrypoint;
+    if (params.hasEntrypoint()) entrypoint = params.getEntrypoint();
     auto target = subrequest_channel_into_kj(
-        server->resolve_peer_cache(*session, toRust(context.getParams().getService())));
+        server->resolve_peer_service(*session, toRust(params.getService()), toRust(entrypoint),
+            kj::mv(props), params.getFromPersistentStub()));
     context.initResults(capnp::MessageSize{4, 1})
         .setEntrypoint(kj::heap<WorkerdBootstrapImpl>(kj::mv(target), httpOverCapnpFactory));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> describeActorNamespace(DescribeActorNamespaceContext context) override {
+    auto params = context.getParams();
+    auto desc = server->describe_peer_actor_namespace(
+        toRust(params.getService()), toRust(params.getClassName()));
+    auto results = context.initResults(capnp::MessageSize{2, 1});
+    results.setDurable(desc.durable);
+    results.setUniqueKey(kj::heapString(desc.unique_key.data(), desc.unique_key.size()));
     return kj::READY_NOW;
   }
 
@@ -681,14 +740,18 @@ kj::Own<RpcClient> new_rpc_client(const WorkerFactory& factory, kj::Own<kj::Asyn
   return kj::heap<RpcClient>(kj::heap<RpcClient::Impl>(factory, kj::mv(session), kj::mv(target)));
 }
 
-kj::Own<RpcClient> rpc_client_debug_actor(
-    const RpcClient& session, ::rust::Str service, ::rust::Str className, ::rust::Str actorId) {
+kj::Own<RpcClient> rpc_client_debug_actor(const RpcClient& session,
+    ::rust::Str service,
+    ::rust::Str className,
+    ::rust::Str actorId,
+    bool routed) {
   auto& impl = session.getImpl();
   auto peer = impl.session->bootstrap.castAs<rpc::WorkerdDebugPort>();
   auto request = peer.getActorRequest();
   request.setService(kj::str(service));
   request.setEntrypoint(kj::str(className));
   request.setActorId(kj::str(actorId));
+  request.setRouted(routed);
   return kj::heap<RpcClient>(kj::heap<RpcClient::Impl>(
       impl.factory, kj::addRef(*impl.session), request.send().getActor()));
 }
@@ -700,6 +763,40 @@ kj::Own<RpcClient> rpc_client_debug_entrypoint(const RpcClient& session, ::rust:
   request.setService(kj::str(service));
   return kj::heap<RpcClient>(kj::heap<RpcClient::Impl>(
       impl.factory, kj::addRef(*impl.session), request.send().getEntrypoint()));
+}
+
+kj::Own<RpcClient> rpc_client_peer_entrypoint(const RpcClient& session,
+    ::rust::Str service,
+    kj::Maybe<::rust::Str> entrypoint,
+    kj::Maybe<const Frankenvalue&> props,
+    bool persistent) {
+  auto& impl = session.getImpl();
+  auto peer = impl.session->bootstrap.castAs<rpc::WorkerdDebugPort>();
+  auto request = peer.getEntrypointRequest();
+  request.setService(kj::str(service));
+  KJ_IF_SOME(ep, entrypoint) {
+    request.setEntrypoint(kj::str(ep));
+  }
+  KJ_IF_SOME(p, props) {
+    const_cast<Frankenvalue&>(p).toCapnp(request.initProps());
+  }
+  request.setFromPersistentStub(persistent);
+  return kj::heap<RpcClient>(kj::heap<RpcClient::Impl>(
+      impl.factory, kj::addRef(*impl.session), request.send().getEntrypoint()));
+}
+
+kj::Promise<ActorNamespaceDescription> rpc_client_describe_actor_namespace(
+    const RpcClient& session, ::rust::Str service, ::rust::Str className) {
+  auto& impl = session.getImpl();
+  auto peer = impl.session->bootstrap.castAs<rpc::WorkerdDebugPort>();
+  auto request = peer.describeActorNamespaceRequest();
+  request.setService(kj::str(service));
+  request.setClassName(kj::str(className));
+  auto response = co_await request.send();
+  co_return ActorNamespaceDescription{
+    .durable = response.getDurable(),
+    .unique_key = toRustString(response.getUniqueKey()),
+  };
 }
 
 kj::Promise<rust::worker::CustomEventResult> rpc_client_custom_event(const RpcClient& client,

@@ -225,6 +225,16 @@ impl Cluster {
             .then(|| self.registry.address(node))?
     }
 
+    /// The live instance advertising `address`, from the listing when it has one, else after a
+    /// fresh listing.
+    pub async fn node_at(&self, address: &str, now_ms: u64) -> Option<String> {
+        if let Some(node) = self.registry.node_at(address, now_ms) {
+            return Some(node);
+        }
+        self.peers(now_ms).await.ok()?;
+        self.registry.node_at(address, now_ms)
+    }
+
     pub async fn acquire_or_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<Route> {
         let mut claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
         // Named open here, but not open here. Evicted here with the bucket

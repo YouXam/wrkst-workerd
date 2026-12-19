@@ -29,6 +29,7 @@ use crate::bindings::ActorConfig;
 use crate::bridge::ffi;
 use crate::bridge::ffi::AddWorkerOutcome;
 use crate::bridge::ffi::RemoveWorkerOutcome;
+use crate::bridge::ffi::RepointBindingOutcome;
 use crate::channels::ServerHandle;
 use crate::config::RemovalDrain;
 use crate::config::Reporter;
@@ -252,6 +253,7 @@ impl Server {
     /// `digest` identifies the configuration: adding the same digest again answers that it was
     /// already loaded, and a different one that a restart is required, since a serving name
     /// cannot be remade.
+    #[expect(clippy::too_many_lines, reason = "the add: validate, compile, link")]
     pub(crate) async fn add_worker(
         self: &Rc<Self>,
         service_name: String,
@@ -321,6 +323,20 @@ impl Server {
             )));
         }
 
+        let remote_bindings = match crate::remote::collect_remote_namespace_bindings(conf) {
+            Ok(bindings) => bindings,
+            Err(error) => return Ok(AddWorkerOutcome::error(error.to_string())),
+        };
+        let remote_configs = match crate::remote::fetch_remote_namespace_configs(
+            self.cluster(),
+            remote_bindings,
+            |service, class| crate::remote::local_namespace_config(self, service, class),
+        )
+        .await
+        {
+            Ok(configs) => configs,
+            Err(message) => return Ok(AddWorkerOutcome::error(message)),
+        };
         let worker = match WorkerService::new_from_flat(
             Rc::clone(self.factory()),
             &service_name,
@@ -328,6 +344,7 @@ impl Server {
             &words,
             self.actor_configs(),
             &configs,
+            &remote_configs,
             &report,
         )
         .await
@@ -366,6 +383,54 @@ impl Server {
         self.adopt_worker_alarms(&worker).await;
         self.admin().record_added(service_name, digest);
         Ok(AddWorkerOutcome::added())
+    }
+
+    /// The admin channel's `repointBinding`: points a remote binding of `service_name` at
+    /// `target_service` on the instance advertising `address`, without reloading the Worker.
+    pub(crate) fn repoint_binding(
+        &self,
+        service_name: &str,
+        binding_name: &str,
+        target_service: &str,
+        address: &str,
+    ) -> RepointBindingOutcome {
+        if service_name.is_empty()
+            || binding_name.is_empty()
+            || target_service.is_empty()
+            || address.is_empty()
+        {
+            return RepointBindingOutcome {
+                status: 3,
+                message: "serviceName, bindingName, targetService and address must not be empty."
+                    .to_owned(),
+            };
+        }
+        let Some(service) = self.graph().get(service_name) else {
+            return RepointBindingOutcome {
+                status: 1,
+                message: String::new(),
+            };
+        };
+        let Some(worker) = service.as_worker() else {
+            return RepointBindingOutcome {
+                status: 3,
+                message: format!("Service \"{service_name}\" is not a Worker."),
+            };
+        };
+        match worker.repoint_binding(binding_name, target_service, address) {
+            None => RepointBindingOutcome {
+                status: 1,
+                message: String::new(),
+            },
+            Some(Err(())) => RepointBindingOutcome {
+                status: 2,
+                message: String::new(),
+            },
+            Some(Ok(())) => RepointBindingOutcome {
+                status: 0,
+                message: String::new(),
+            },
+        }
     }
 
     /// Whoever serves a namespace now schedules its alarms: entries in the index left by an

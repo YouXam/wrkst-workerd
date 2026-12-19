@@ -38,6 +38,17 @@ class ChannelTokenHandler: public kj::PtrTarget {
         Frankenvalue props,
         Persistent persistent) = 0;
 
+    // A service token with a cluster address: `clusterAddress` is the instance to reach the
+    // service through. The default ignores the address, for resolvers with no cluster.
+    virtual kj::Rc<IoChannelFactory::SubrequestChannel> resolveEntrypointAt(
+        kj::Maybe<kj::StringPtr> clusterAddress,
+        kj::StringPtr serviceName,
+        kj::Maybe<kj::StringPtr> entrypoint,
+        Frankenvalue props,
+        Persistent persistent) {
+      return resolveEntrypoint(serviceName, entrypoint, kj::mv(props), persistent);
+    }
+
     virtual kj::Rc<IoChannelFactory::ActorClassChannel> resolveActorClass(kj::StringPtr serviceName,
         kj::Maybe<kj::StringPtr> entrypoint,
         Frankenvalue props,
@@ -47,6 +58,19 @@ class ChannelTokenHandler: public kj::PtrTarget {
         kj::ArrayPtr<const byte> id,
         kj::Maybe<kj::StringPtr> name,
         Persistent persistent) = 0;
+
+    // An actor token with a cluster address: the actor is of `className` in `service` on the
+    // instance at `clusterAddress`. The default ignores the target, as `resolveEntrypointAt`.
+    virtual kj::Rc<IoChannelFactory::ActorChannel> resolveActorAt(
+        kj::Maybe<kj::StringPtr> clusterAddress,
+        kj::Maybe<kj::StringPtr> service,
+        kj::Maybe<kj::StringPtr> className,
+        kj::StringPtr namespaceKey,
+        kj::ArrayPtr<const byte> id,
+        kj::Maybe<kj::StringPtr> name,
+        Persistent persistent) {
+      return resolveActor(namespaceKey, id, name, persistent);
+    }
   };
 
   // workerd's implementation of `IoChannelFactory::SelfTokenFactory`. Produces the encoded
@@ -72,7 +96,8 @@ class ChannelTokenHandler: public kj::PtrTarget {
       kj::StringPtr serviceName,
       kj::Maybe<kj::StringPtr> entrypoint,
       Frankenvalue& props,
-      Persistent persistent);
+      Persistent persistent,
+      kj::Maybe<kj::StringPtr> clusterAddress = kj::none);
   kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> encodeActorClassChannelToken(
       IoChannelFactory::ChannelTokenUsage usage,
       kj::StringPtr serviceName,
@@ -83,7 +108,10 @@ class ChannelTokenHandler: public kj::PtrTarget {
       kj::StringPtr namespaceKey,
       kj::ArrayPtr<const byte> id,
       kj::Maybe<kj::StringPtr> name,
-      Persistent persistent);
+      Persistent persistent,
+      kj::Maybe<kj::StringPtr> clusterAddress = kj::none,
+      kj::Maybe<kj::StringPtr> service = kj::none,
+      kj::Maybe<kj::StringPtr> className = kj::none);
   kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> encodeRestoredChannelToken(
       IoChannelFactory::ChannelTokenUsage usage,
       ChannelToken::Type type,
@@ -158,7 +186,8 @@ class ChannelTokenHandler: public kj::PtrTarget {
       kj::StringPtr serviceName,
       kj::Maybe<kj::StringPtr> entrypoint,
       Frankenvalue& props,
-      Persistent persistent);
+      Persistent persistent,
+      kj::Maybe<kj::StringPtr> clusterAddress);
   void encodeFrankenvalue(IoChannelFactory::ChannelTokenUsage usage,
       Frankenvalue& value,
       rpc::Frankenvalue::Builder valueBuilder,

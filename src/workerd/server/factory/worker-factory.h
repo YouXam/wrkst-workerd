@@ -99,6 +99,7 @@ struct ActorStorageSpec;
 struct LegacyAlarm;
 struct HeaderEdit;
 struct UdpDatagram;
+struct ActorNamespaceDescription;
 
 // How the config message is read: configs can legitimately be very large and are not malicious.
 constexpr capnp::ReaderOptions CONFIG_READER_OPTIONS = {.traversalLimitInWords = kj::maxValue};
@@ -172,11 +173,24 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
       kj::Maybe<kj::StringPtr> entrypoint,
       Frankenvalue props,
       Persistent persistent) override;
+  kj::Rc<IoChannelFactory::SubrequestChannel> resolveEntrypointAt(
+      kj::Maybe<kj::StringPtr> clusterAddress,
+      kj::StringPtr serviceName,
+      kj::Maybe<kj::StringPtr> entrypoint,
+      Frankenvalue props,
+      Persistent persistent) override;
   kj::Rc<IoChannelFactory::ActorClassChannel> resolveActorClass(kj::StringPtr serviceName,
       kj::Maybe<kj::StringPtr> entrypoint,
       Frankenvalue props,
       Persistent persistent) override;
   kj::Rc<IoChannelFactory::ActorChannel> resolveActor(kj::StringPtr namespaceKey,
+      kj::ArrayPtr<const byte> id,
+      kj::Maybe<kj::StringPtr> name,
+      Persistent persistent) override;
+  kj::Rc<IoChannelFactory::ActorChannel> resolveActorAt(kj::Maybe<kj::StringPtr> clusterAddress,
+      kj::Maybe<kj::StringPtr> service,
+      kj::Maybe<kj::StringPtr> className,
+      kj::StringPtr namespaceKey,
       kj::ArrayPtr<const byte> id,
       kj::Maybe<kj::StringPtr> name,
       Persistent persistent) override;
@@ -508,9 +522,23 @@ class RpcClient final {
 void actor_close_storage(const ActorHandle& actor);
 
 kj::Own<RpcClient> new_rpc_client(const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream);
-kj::Own<RpcClient> rpc_client_debug_actor(
-    const RpcClient& session, ::rust::Str service, ::rust::Str className, ::rust::Str actorId);
+kj::Own<RpcClient> rpc_client_debug_actor(const RpcClient& session,
+    ::rust::Str service,
+    ::rust::Str className,
+    ::rust::Str actorId,
+    bool routed);
 kj::Own<RpcClient> rpc_client_debug_entrypoint(const RpcClient& session, ::rust::Str service);
+// A service entrypoint on a cluster peer, by `WorkerdDebugPort.getEntrypoint` over `session`, with
+// the entrypoint's props. Pipelined, and keeps the session alive, as `rpc_client_debug_actor`.
+kj::Own<RpcClient> rpc_client_peer_entrypoint(const RpcClient& session,
+    ::rust::Str service,
+    kj::Maybe<::rust::Str> entrypoint,
+    kj::Maybe<const Frankenvalue&> props,
+    bool persistent);
+// A Durable Object class's namespace on a cluster peer, by
+// `WorkerdDebugPort.describeActorNamespace`.
+kj::Promise<ActorNamespaceDescription> rpc_client_describe_actor_namespace(
+    const RpcClient& session, ::rust::Str service, ::rust::Str className);
 kj::Promise<rust::worker::CustomEventResult> rpc_client_custom_event(const RpcClient& client,
     kj::Own<WorkerInterface::CustomEvent> event,
     kj::Maybe<::rust::Str> cfBlobJson);
@@ -540,6 +568,12 @@ inline uint64_t request_not_delivered_detail_id() {
 }
 inline uint64_t actor_predecessor_rejected_detail_id() {
   return jsg::ACTOR_PREDECESSOR_REJECTED_DETAIL_ID;
+}
+inline uint64_t remote_target_unavailable_detail_id() {
+  return jsg::REMOTE_TARGET_UNAVAILABLE_DETAIL_ID;
+}
+inline uint64_t remote_target_not_found_detail_id() {
+  return jsg::REMOTE_TARGET_NOT_FOUND_DETAIL_ID;
 }
 
 uint16_t factory_start_inspector(const WorkerFactory& factory, ::rust::Str address);
@@ -581,7 +615,8 @@ kj::Own<PendingToken> factory_encode_subrequest_token(const WorkerFactory& facto
     kj::Maybe<::rust::Str> entrypoint,
     kj::Maybe<const Frankenvalue&> props,
     bool persistent,
-    TokenUsage usage);
+    TokenUsage usage,
+    kj::Maybe<::rust::Str> clusterAddress);
 kj::Own<PendingToken> factory_encode_actor_class_token(const WorkerFactory& factory,
     ::rust::Str serviceName,
     ::rust::Str className,
@@ -592,6 +627,9 @@ kj::Own<PendingToken> factory_encode_actor_token(const WorkerFactory& factory,
     ::rust::Str uniqueKey,
     const ActorIdHandle& id,
     bool persistent,
-    TokenUsage usage);
+    TokenUsage usage,
+    kj::Maybe<::rust::Str> clusterAddress,
+    kj::Maybe<::rust::Str> service,
+    kj::Maybe<::rust::Str> className);
 
 }  // namespace workerd::server

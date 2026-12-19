@@ -5,7 +5,9 @@
 // One admin RPC per line of stdin, over the fd a server was given as `--admin-fd`, for tests
 // that drive several workerd processes (`dynamic-handoff-test.py`). One connection serves every
 // command: `add <name> <source>`, `do <class> <uniqueKey> <name> <source>`, `remove <name>`,
-// `stats`, `quit`.
+// `stats`, `repoint <worker> <binding> <targetService> <address>`,
+// `svcbind <name> <source> <binding> <targetService> <address> [entrypoint] [propsJson]`,
+// `dobind <name> <source> <binding> <targetService> <class> <address>`, `quit`.
 #include <workerd/server/workerd-admin.capnp.h>
 #include <workerd/server/workerd.capnp.h>
 
@@ -18,6 +20,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace admin = workerd::server::admin;
 namespace config = workerd::server::config;
@@ -48,6 +51,90 @@ int main(int argc, char** argv) {
     if (op == "stats") {
       auto reply = client.statsRequest().send().wait(io.waitScope);
       printf("stats %u\n", reply.getWorkerServiceCount());
+    } else if (op == "repoint") {
+      std::string binding, targetService, address;
+      words >> name >> binding >> targetService >> address;
+      auto request = client.repointBindingRequest();
+      request.setServiceName(name.c_str());
+      request.setBindingName(binding.c_str());
+      request.setTargetService(targetService.c_str());
+      request.setAddress(address.c_str());
+      auto reply = request.send().wait(io.waitScope);
+      auto result = reply.getResult();
+      switch (result.which()) {
+        case admin::RepointBindingResult::Which::OK:
+          printf("repointed\n");
+          break;
+        case admin::RepointBindingResult::Which::NOT_FOUND:
+          printf("notFound\n");
+          break;
+        case admin::RepointBindingResult::Which::NOT_REMOTE:
+          printf("notRemote\n");
+          break;
+        case admin::RepointBindingResult::Which::ERROR:
+          printf("error: %s\n", result.getError().cStr());
+          break;
+      }
+    } else if (op == "svcbind" || op == "dobind") {
+      bool service = op == "svcbind";
+      std::string bindingName, targetService, address, entrypoint, props;
+      words >> name >> source >> bindingName >> targetService;
+      if (service) {
+        words >> address;
+        if (words >> entrypoint) {
+          if (words >> props) {}
+        }
+      } else {
+        words >> className >> address;
+      }
+      auto text = readFile(source);
+      capnp::MallocMessageBuilder message;
+      auto worker = message.initRoot<config::Worker>();
+      worker.setCompatibilityDate("2026-01-01");
+      auto module = worker.initModules(1)[0];
+      module.setName("worker.js");
+      module.setEsModule(text.c_str());
+      auto binding = worker.initBindings(1)[0];
+      binding.setName(bindingName.c_str());
+      if (service) {
+        auto designator = binding.initService();
+        designator.setName(targetService.c_str());
+        if (address != "-") {
+          designator.setClusterAddress(address.c_str());
+        }
+        if (!entrypoint.empty() && entrypoint != "-") {
+          designator.setEntrypoint(entrypoint.c_str());
+        }
+        if (!props.empty()) {
+          designator.initProps().setJson(props.c_str());
+        }
+      } else {
+        auto designator = binding.initDurableObjectNamespace();
+        designator.setClassName(className.c_str());
+        designator.setServiceName(targetService.c_str());
+        designator.setClusterAddress(address.c_str());
+      }
+      auto request = client.addWorkerRequest();
+      request.setServiceName(name.c_str());
+      request.setDigest(kj::ArrayPtr<const kj::byte>(
+          reinterpret_cast<const kj::byte*>(text.data()), kj::min(text.size(), size_t(32))));
+      request.setWorker(worker.asReader());
+      auto reply = request.send().wait(io.waitScope);
+      auto result = reply.getResult();
+      switch (result.which()) {
+        case admin::AddWorkerResult::Which::ADDED:
+          printf("added\n");
+          break;
+        case admin::AddWorkerResult::Which::ALREADY_LOADED:
+          printf("alreadyLoaded\n");
+          break;
+        case admin::AddWorkerResult::Which::RESTART_REQUIRED:
+          printf("restartRequired: %s\n", result.getRestartRequired().cStr());
+          break;
+        case admin::AddWorkerResult::Which::ERROR:
+          printf("error: %s\n", result.getError().cStr());
+          break;
+      }
     } else if (op == "remove") {
       words >> name;
       auto request = client.removeWorkerRequest();
@@ -55,8 +142,12 @@ int main(int argc, char** argv) {
       auto reply = request.send().wait(io.waitScope);
       auto result = reply.getResult();
       switch (result.which()) {
-        case admin::RemoveWorkerResult::Which::REMOVED: printf("removed\n"); break;
-        case admin::RemoveWorkerResult::Which::NOT_FOUND: printf("notFound\n"); break;
+        case admin::RemoveWorkerResult::Which::REMOVED:
+          printf("removed\n");
+          break;
+        case admin::RemoveWorkerResult::Which::NOT_FOUND:
+          printf("notFound\n");
+          break;
         case admin::RemoveWorkerResult::Which::RESTART_REQUIRED:
           printf("restartRequired: %s\n", result.getRestartRequired().cStr());
           break;
@@ -69,10 +160,18 @@ int main(int argc, char** argv) {
       bool durable = op == "do";
       if (durable) words >> className >> uniqueKey;
       words >> name >> source;
+      std::vector<std::string> flags;
+      for (std::string flag; words >> flag;) {
+        flags.push_back(flag);
+      }
       auto text = readFile(source);
       capnp::MallocMessageBuilder message;
       auto worker = message.initRoot<config::Worker>();
       worker.setCompatibilityDate("2026-01-01");
+      if (!flags.empty()) {
+        auto list = worker.initCompatibilityFlags(flags.size());
+        for (size_t i = 0; i < flags.size(); ++i) list.set(i, flags[i].c_str());
+      }
       auto module = worker.initModules(1)[0];
       module.setName("worker.js");
       module.setEsModule(text.c_str());
@@ -94,8 +193,12 @@ int main(int argc, char** argv) {
       auto reply = request.send().wait(io.waitScope);
       auto result = reply.getResult();
       switch (result.which()) {
-        case admin::AddWorkerResult::Which::ADDED: printf("added\n"); break;
-        case admin::AddWorkerResult::Which::ALREADY_LOADED: printf("alreadyLoaded\n"); break;
+        case admin::AddWorkerResult::Which::ADDED:
+          printf("added\n");
+          break;
+        case admin::AddWorkerResult::Which::ALREADY_LOADED:
+          printf("alreadyLoaded\n");
+          break;
         case admin::AddWorkerResult::Which::RESTART_REQUIRED:
           printf("restartRequired: %s\n", result.getRestartRequired().cStr());
           break;

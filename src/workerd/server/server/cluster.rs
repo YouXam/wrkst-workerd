@@ -209,7 +209,7 @@ impl Signal {
 const ALARMS_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct RpcConnection {
-    client: KjOwn<ffi::RpcClient>,
+    pub(crate) client: KjOwn<ffi::RpcClient>,
     /// Set once the session it runs over disconnected: nothing sent on it arrives.
     down: Rc<Cell<bool>>,
 }
@@ -786,7 +786,7 @@ impl ClusterNode {
             };
             // A channel per stub, so a stub stays with the instance it reached.
             let connection = RpcConnection {
-                client: ffi::rpc_client_debug_actor(&session.client, service, class, actor)?,
+                client: ffi::rpc_client_debug_actor(&session.client, service, class, actor, true)?,
                 down: Rc::clone(&session.down),
             };
             return Ok(Leader::Remote(Rc::new(connection), node));
@@ -812,8 +812,29 @@ impl ClusterNode {
         }))))
     }
 
+    /// The address peers dial, which this instance answers for.
+    pub fn own_address(&self) -> &str {
+        &self.advertise
+    }
+
+    /// The live instance advertising `address`; this instance for its own address.
+    pub async fn node_for_address(&self, address: &str) -> Option<String> {
+        if address == self.advertise {
+            return Some(self.cluster.node().to_owned());
+        }
+        self.cluster.node_at(address, cluster::now_ms()).await
+    }
+
     /// The session to instance `node` at `address`: the open one, the one
     /// being dialed, or a new one.
+    pub(crate) async fn connection(
+        &self,
+        node: &str,
+        address: &str,
+    ) -> std::io::Result<Rc<RpcConnection>> {
+        self.session(node, address).await
+    }
+
     async fn session(&self, node: &str, address: &str) -> std::io::Result<Rc<RpcConnection>> {
         let dial = |node: &str, address: &str| self.dial(node, address);
         let session = self.sessions.get(node, address, dial).await;

@@ -28,6 +28,7 @@ fn compile(
         message.get_root_as_reader::<worker::Reader>().unwrap(),
         actor_configs,
         &actor_configs["main"],
+        &Default::default(),
         experimental,
     )
     .unwrap()
@@ -67,6 +68,7 @@ fn designator(service: &str) -> Designator {
         service: service.to_owned(),
         entrypoint: None,
         props_json: None,
+        cluster_address: None,
         error_context: String::new(),
     }
 }
@@ -133,6 +135,7 @@ fn subrequest_channels_start_after_the_special_ones() {
                 service: "target".to_owned(),
                 entrypoint: Some("ep".to_owned()),
                 props_json: Some("{\"x\":1}".to_owned()),
+                cluster_address: None,
                 error_context: "Worker \"main\"'s binding \"SVC\"".to_owned(),
             },
             Designator {
@@ -203,15 +206,21 @@ fn durable_object_namespaces() {
         [
             ActorDesignator {
                 service: None,
-                class_name: "Counter".to_owned()
+                class_name: "Counter".to_owned(),
+                cluster_address: None,
+                remote_unique_key: None,
             },
             ActorDesignator {
                 service: None,
-                class_name: "Cache".to_owned()
+                class_name: "Cache".to_owned(),
+                cluster_address: None,
+                remote_unique_key: None,
             },
             ActorDesignator {
                 service: Some("other".to_owned()),
-                class_name: "Remote".to_owned()
+                class_name: "Remote".to_owned(),
+                cluster_address: None,
+                remote_unique_key: None,
             },
         ]
     );

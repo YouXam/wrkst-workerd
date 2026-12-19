@@ -750,6 +750,13 @@ struct ServiceDesignator {
     # A JSON-encoded value.
   }
 
+  clusterAddress @4 :Text;
+  # In cluster mode, the cluster address of the instance that serves `name`. A binding with a
+  # cluster address reaches the service on whichever live member advertises the address, or
+  # locally when the address is this instance's own, even when the service is not in this
+  # process's config; an admin `repointBinding` call can change it and `name` without reloading
+  # the Worker. When empty or absent, the binding resolves `name` in this process only.
+
   # TODO(someday): Options to specify which event types are allowed.
   # TODO(someday): Allow adding an outgoing middleware stack here (see TODO in Service, above).
 }
@@ -1078,6 +1085,12 @@ struct Worker {
       # entrypoint here; the class name IS the entrypoint.)
 
       obsolete2 @2 :AnyPointer;
+
+      clusterAddress @3 :Text;
+      # In cluster mode, the cluster address of the instance that serves `serviceName`. As
+      # `ServiceDesignator.clusterAddress`, the binding reaches that instance's namespace, and an
+      # admin `repointBinding` call can change it and `serviceName` without reloading the Worker.
+      # Requests for an object run on the namespace's leader, not on the calling instance.
     }
 
     struct CryptoKey {

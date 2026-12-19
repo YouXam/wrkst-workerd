@@ -259,6 +259,21 @@ impl ServerHandle {
             .upgrade()
             .map_or_else(Vec::new, |server| server.worker_cpu_stats())
     }
+    pub(crate) fn repoint_binding(
+        &self,
+        service_name: &str,
+        binding_name: &str,
+        target_service: &str,
+        address: &str,
+    ) -> ffi::RepointBindingOutcome {
+        self.0.upgrade().map_or_else(
+            || ffi::RepointBindingOutcome {
+                status: 3,
+                message: "the server is shutting down".to_owned(),
+            },
+            |server| server.repoint_binding(service_name, binding_name, target_service, address),
+        )
+    }
 }
 
 impl WorkerInterfaceList {

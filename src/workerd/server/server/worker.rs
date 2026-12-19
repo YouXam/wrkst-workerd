@@ -12,6 +12,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ptr;
 use std::rc::Rc;
@@ -34,6 +35,7 @@ use crate::bindings::CompiledBindings;
 use crate::bindings::Designator;
 use crate::bindings::Exports;
 use crate::bindings::LoopbackGlobals;
+use crate::bindings::RemoteNamespaceConfigs;
 use crate::bindings::SPECIAL_SUBREQUEST_CHANNEL_COUNT;
 use crate::bindings::compile_bindings;
 use crate::bindings::len_u32;
@@ -67,6 +69,8 @@ use crate::config::invalid_config_error;
 use crate::config::text;
 use crate::loader::WorkerLoaderNamespace;
 use crate::loader::dynamic_transfer_error;
+use crate::remote::RemoteNamespace;
+use crate::remote::RemoteServiceChannel;
 
 /// What the link stage resolves for a worker: every designator its config names, and the loopback
 /// channels `ctx.exports` was numbered with.
@@ -86,9 +90,60 @@ pub struct PendingLink {
 /// The I/O channel table of a linked worker: what each channel number its bindings hold reaches.
 /// One per worker, shared by every request. The runtime's `IoChannelFactory`.
 ///
-/// A dynamic worker's `env` channels are the factory's own (worker-factory-impl.h); its table
-/// here holds only the channels numbered after them, its `ctx.exports`, and `first_subrequest`
-/// / `first_actor_class` say where it starts. A config worker's table starts at zero.
+/// A Durable Object namespace a binding reaches: this instance's, or another instance's through
+/// its namespace there.
+pub enum Namespace {
+    Local(Rc<ActorNamespace>),
+    Remote(Rc<RemoteNamespace>),
+}
+
+impl Namespace {
+    pub fn unique_key(&self) -> Option<String> {
+        match self {
+            Self::Local(namespace) => namespace.unique_key().map(str::to_owned),
+            Self::Remote(namespace) => namespace.unique_key(),
+        }
+    }
+
+    pub fn channel(&self, id: KjOwn<ActorIdHandle>, persistent: Persistent) -> Rc<dyn Channel> {
+        match self {
+            Self::Local(namespace) => namespace.channel(id, persistent),
+            Self::Remote(namespace) => Rc::clone(namespace).channel(id, persistent),
+        }
+    }
+
+    pub fn channel_by_name(&self, name: &str, persistent: Persistent) -> Rc<dyn Channel> {
+        match self {
+            Self::Local(namespace) => namespace.channel_by_name(name, persistent),
+            Self::Remote(namespace) => Rc::clone(namespace).channel_by_name(name, persistent),
+        }
+    }
+
+    pub async fn evict_all_for_test(&self, hibernate: bool) -> Result<()> {
+        match self {
+            Self::Local(namespace) => namespace.evict_all_for_test(hibernate).await,
+            Self::Remote(namespace) => namespace.evict_all_for_test(),
+        }
+    }
+}
+
+/// A remote-capable binding of a Worker, which `repointBinding` can point elsewhere.
+pub enum BindingHandle {
+    /// A service binding with a cluster address.
+    Service(Rc<RemoteServiceChannel>),
+    /// A Durable Object namespace binding with a cluster address.
+    Namespace(Rc<RemoteNamespace>),
+}
+
+/// Where a Worker's bindings sit in its channel table, for `repointBinding`.
+#[derive(Default)]
+pub struct BindingSlots {
+    /// Service binding names and their index in `CompiledBindings::subrequest`.
+    pub service: HashMap<String, u32>,
+    /// Durable Object namespace binding names and their index in `CompiledBindings::actors`.
+    pub actor: HashMap<String, usize>,
+}
+
 pub struct LinkedChannels {
     pub first_subrequest: u32,
     /// Indexed by channel number less `first_subrequest`: the two global-outbound slots, the
@@ -96,7 +151,7 @@ pub struct LinkedChannels {
     /// if any).
     pub subrequest: Vec<Rc<dyn Channel>>,
     /// Indexed by actor channel; `None` when the binding's config was invalid.
-    pub actor: Vec<Option<Rc<ActorNamespace>>>,
+    pub actor: Vec<Option<Namespace>>,
     pub first_actor_class: u32,
     /// Indexed by actor class channel less `first_actor_class`.
     pub actor_class: Vec<Rc<dyn ActorClass>>,
@@ -144,6 +199,10 @@ pub struct WorkerService {
     /// The namespaces of the classes the config gives storage to, by class name, in config
     /// order. Cleared by `unlink`: each namespace's class refers back to this service.
     namespaces: RefCell<LinkedHashMap<String, Rc<ActorNamespace>>>,
+    /// Where the bindings are in the channel table, to build handles for `repointBinding`.
+    binding_slots: BindingSlots,
+    /// The bindings that reach another cluster instance, by binding name.
+    binding_handles: RefCell<HashMap<String, BindingHandle>>,
     /// Whether this worker rejects every request and actor construction because of config errors
     /// attributed to its deployment.
     broken: Cell<bool>,
@@ -168,12 +227,17 @@ impl WorkerService {
     /// Compiles the worker `conf` (the config's service `service_index`, named `name`) and
     /// prepares its link. Config errors are reported, not returned: a worker with errors still
     /// exists so that the rest of the config's errors can be found.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per part of the Worker it is built from"
+    )]
     pub async fn new(
         factory: Rc<Factory>,
         name: &str,
         service_index: u32,
         conf: worker::Reader<'_>,
         actor_configs: &ActorConfigs,
+        remote_actor_configs: &RemoteNamespaceConfigs,
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
@@ -185,6 +249,7 @@ impl WorkerService {
             CompileSource::Configured(service_index),
             actor_configs,
             actor_configs.get(name).unwrap_or(&empty),
+            remote_actor_configs,
             inbound_listeners,
             report,
         )
@@ -196,6 +261,10 @@ impl WorkerService {
     /// inbound listeners of its own; the errors it compiles with are `report`'s, so that the
     /// caller can hand them back instead of failing the server. `local_actor_configs` are the
     /// namespaces its own config declares (`collect_dynamic_actor_configs`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per part of the Worker it is built from"
+    )]
     pub async fn new_from_flat(
         factory: Rc<Factory>,
         name: &str,
@@ -203,6 +272,7 @@ impl WorkerService {
         words: &[u64],
         actor_configs: &ActorConfigs,
         local_actor_configs: &ActorConfigMap,
+        remote_actor_configs: &RemoteNamespaceConfigs,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
         Self::from_config(
@@ -212,6 +282,7 @@ impl WorkerService {
             CompileSource::Flat(words),
             actor_configs,
             local_actor_configs,
+            remote_actor_configs,
             Vec::new(),
             report,
         )
@@ -222,6 +293,10 @@ impl WorkerService {
         clippy::too_many_arguments,
         reason = "one parameter per part of the Worker it is built from"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiling a Worker and preparing its link"
+    )]
     async fn from_config(
         factory: Rc<Factory>,
         name: &str,
@@ -229,14 +304,21 @@ impl WorkerService {
         source: CompileSource<'_>,
         actor_configs: &ActorConfigs,
         local_actor_configs: &ActorConfigMap,
+        remote_actor_configs: &RemoteNamespaceConfigs,
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
         let experimental = factory.experimental();
 
-        let mut bindings =
-            compile_bindings(name, conf, actor_configs, local_actor_configs, experimental)
-                .map_err(capnp_error)?;
+        let mut bindings = compile_bindings(
+            name,
+            conf,
+            actor_configs,
+            local_actor_configs,
+            remote_actor_configs,
+            experimental,
+        )
+        .map_err(capnp_error)?;
         for error in std::mem::take(&mut bindings.errors) {
             report.service_error(name, error);
         }
@@ -311,6 +393,10 @@ impl WorkerService {
         .map_err(capnp_error)?;
         ffi::worker_set_ctx_exports(&compiled, &loopback.globals)?;
 
+        let binding_slots = BindingSlots {
+            service: bindings.service_bindings.clone(),
+            actor: bindings.actor_bindings.clone(),
+        };
         let pending = pending_link(name, conf, bindings, loopback, report).map_err(capnp_error)?;
 
         let this = Rc::new(Self {
@@ -327,6 +413,8 @@ impl WorkerService {
             pending: RefCell::new(Some(pending)),
             channels: RefCell::new(None),
             namespaces: RefCell::new(LinkedHashMap::new()),
+            binding_slots,
+            binding_handles: RefCell::default(),
             broken: Cell::new(false),
             removed: Cell::new(false),
             active_requests: Cell::new(0),
@@ -426,6 +514,8 @@ impl WorkerService {
             pending: RefCell::new(None),
             channels: RefCell::new(None),
             namespaces: RefCell::new(LinkedHashMap::new()),
+            binding_slots: BindingSlots::default(),
+            binding_handles: RefCell::default(),
             broken: Cell::new(false),
             removed: Cell::new(false),
             active_requests: Cell::new(0),
@@ -852,6 +942,44 @@ impl WorkerService {
         Ok(())
     }
 
+    /// Where the worker's bindings are in its channel table, as compiled.
+    #[must_use]
+    pub fn binding_slots(&self) -> &BindingSlots {
+        &self.binding_slots
+    }
+
+    /// Records the remote bindings' handles, by binding name, for `repointBinding`.
+    pub fn set_binding_handles(&self, handles: HashMap<String, BindingHandle>) {
+        *self.binding_handles.borrow_mut() = handles;
+    }
+
+    /// Points a remote binding of this worker at `target_service` on the instance advertising
+    /// `address`. `None` when this worker has no binding of that name; `Some(false)` when the
+    /// binding is not remote.
+    #[must_use]
+    pub fn repoint_binding(
+        &self,
+        binding_name: &str,
+        target_service: &str,
+        address: &str,
+    ) -> Option<std::result::Result<(), ()>> {
+        let handles = self.binding_handles.borrow();
+        let Some(handle) = handles.get(binding_name) else {
+            let exists = self.binding_slots.service.contains_key(binding_name)
+                || self.binding_slots.actor.contains_key(binding_name);
+            return exists.then_some(Err(()));
+        };
+        match handle {
+            BindingHandle::Service(channel) => {
+                channel.repoint(address.to_owned(), target_service.to_owned());
+            }
+            BindingHandle::Namespace(namespace) => {
+                namespace.repoint(address.to_owned(), target_service.to_owned());
+            }
+        }
+        Some(Ok(()))
+    }
+
     /// Marks the worker removed by the admin channel: invocations are refused from here on,
     /// while the requests running keep their channels until the removal drain unlinks them.
     pub fn begin_removal(&self) {
@@ -1013,6 +1141,13 @@ impl WorkerService {
         }
     }
 
+    /// This instance's cluster address, if in a cluster.
+    pub fn cluster_address(&self) -> Option<String> {
+        let channels = self.channels.borrow();
+        let server = channels.as_ref()?.server.upgrade()?;
+        server.cluster().map(|node| node.own_address().to_owned())
+    }
+
     /// The token of `entrypoint` with `props` bound, as the runtime encodes it.
     fn token(
         &self,
@@ -1021,6 +1156,7 @@ impl WorkerService {
         persistent: Persistent,
         usage: TokenUsage,
     ) -> Result<KjOwn<PendingToken>> {
+        let cluster_address = self.cluster_address();
         Ok(ffi::factory_encode_subrequest_token(
             self.factory.raw(),
             self.transferable_name()?,
@@ -1028,6 +1164,7 @@ impl WorkerService {
             props.into(),
             persistent,
             usage,
+            cluster_address.as_deref().into(),
         )?)
     }
 }
@@ -1231,7 +1368,7 @@ impl LinkedChannels {
             .ok_or_else(|| kj::failed!("invalid subrequest channel number"))
     }
 
-    fn namespace(&self, channel: u32) -> Result<&Rc<ActorNamespace>> {
+    fn namespace(&self, channel: u32) -> Result<&Namespace> {
         self.actor
             .get(channel as usize)
             .ok_or_else(|| kj::failed!("invalid actor channel number"))?

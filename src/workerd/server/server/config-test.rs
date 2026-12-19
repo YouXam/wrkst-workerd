@@ -209,6 +209,7 @@ fn designator(service: &str, entrypoint: Option<&str>) -> Designator {
         service: service.to_owned(),
         entrypoint: entrypoint.map(str::to_owned),
         props_json: None,
+        cluster_address: None,
         error_context: "Worker \"w\"'s binding \"b\"".to_owned(),
     }
 }

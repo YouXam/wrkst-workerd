@@ -119,6 +119,19 @@ pub mod ffi {
         message: String,
     }
 
+    /// The admin channel's `repointBinding` answer (`RepointBindingResult`'s union, flattened):
+    /// `status` is 0 ok, 1 notFound, 2 notRemote, 3 error; `message` is for error.
+    struct RepointBindingOutcome {
+        status: u8,
+        message: String,
+    }
+
+    /// A Durable Object class's namespace on a cluster peer.
+    struct ActorNamespaceDescription {
+        durable: bool,
+        unique_key: String,
+    }
+
     /// The admin channel's `removeWorker` answer (`RemoveWorkerResult`'s union, flattened):
     /// `status` is 0 removed, 1 notFound, 2 error, 3 restartRequired; `message` is for the last
     /// two.
@@ -871,6 +884,7 @@ pub mod ffi {
             service: &str,
             class_name: &str,
             actor_id: &str,
+            routed: bool,
         ) -> Result<KjOwn<RpcClient>>;
         /// A service on a cluster peer, by `WorkerdDebugPort.getEntrypoint` over `session`: a
         /// worker's default entrypoint, or a service that is not a worker. Pipelined, and it
@@ -879,6 +893,23 @@ pub mod ffi {
             session: &RpcClient,
             service: &str,
         ) -> Result<KjOwn<RpcClient>>;
+        /// A worker entrypoint on a cluster peer, with `entrypoint` (the default without one) and
+        /// `props` from the caller's binding. Pipelined, and keeps the session alive, as
+        /// `rpc_client_debug_actor`.
+        fn rpc_client_peer_entrypoint(
+            session: &RpcClient,
+            service: &str,
+            entrypoint: KjMaybe<&str>,
+            props: KjMaybe<&Frankenvalue>,
+            persistent: bool,
+        ) -> Result<KjOwn<RpcClient>>;
+        /// A Durable Object class's namespace on a cluster peer, by
+        /// `WorkerdDebugPort.describeActorNamespace`.
+        async fn rpc_client_describe_actor_namespace(
+            session: &RpcClient,
+            service: &str,
+            class_name: &str,
+        ) -> Result<ActorNamespaceDescription>;
         /// Sends a custom event (a trace, a JS RPC session, a tail stream, a UDP flow) to the
         /// peer's `WorkerdBootstrap`.
         async fn rpc_client_custom_event(
@@ -926,6 +957,11 @@ pub mod ffi {
         /// `REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID` and `ACTOR_PREDECESSOR_REJECTED_DETAIL_ID`.
         fn request_not_delivered_detail_id() -> u64;
         fn actor_predecessor_rejected_detail_id() -> u64;
+        /// The detail ids marking a remote binding's target unreachable: no live instance at the
+        /// address (`REMOTE_TARGET_UNAVAILABLE_DETAIL_ID`) or no such service or class there
+        /// (`REMOTE_TARGET_NOT_FOUND_DETAIL_ID`).
+        fn remote_target_unavailable_detail_id() -> u64;
+        fn remote_target_not_found_detail_id() -> u64;
 
         /// Starts the inspector on `address` on its own thread; every isolate the factory
         /// creates afterwards registers with it. Returns the bound port.
@@ -1017,6 +1053,7 @@ pub mod ffi {
             props: KjMaybe<&Frankenvalue>,
             persistent: bool,
             usage: TokenUsage,
+            cluster_address: KjMaybe<&str>,
         ) -> Result<KjOwn<PendingToken>>;
         fn factory_encode_actor_class_token(
             factory: &WorkerFactory,
@@ -1032,6 +1069,9 @@ pub mod ffi {
             id: &ActorIdHandle,
             persistent: bool,
             usage: TokenUsage,
+            cluster_address: KjMaybe<&str>,
+            service: KjMaybe<&str>,
+            class_name: KjMaybe<&str>,
         ) -> Result<KjOwn<PendingToken>>;
         /// A channel token as `ChannelTokenHandler` encodes it: bytes that are ready at once,
         /// or a promise of them. `SubrequestChannel::getTokenMaybeSync()` hands the ready bytes
@@ -1182,6 +1222,15 @@ pub mod ffi {
         ) -> Result<Box<RemoveWorkerTask>>;
         async fn remove_worker_task_run(task: Box<RemoveWorkerTask>)
         -> Result<RemoveWorkerOutcome>;
+        /// The admin channel's `repointBinding`: points a remote binding of an existing Worker at
+        /// another service or address, without reloading it.
+        fn repoint_binding(
+            self: &ServerHandle,
+            service_name: &str,
+            binding_name: &str,
+            target_service: &str,
+            address: &str,
+        ) -> RepointBindingOutcome;
 
         /// The admin channel's `dispatchScheduled`, in two calls like `addWorker`: the first
         /// takes the request, the second runs it (and answers as soon as the event runs).
@@ -1222,6 +1271,16 @@ pub mod ffi {
             props: KjOwn<Frankenvalue>,
             persistent: bool,
         ) -> Result<Box<SubrequestChannel>>;
+        /// `resolve_entrypoint` for a token with a cluster address: the entrypoint on the instance
+        /// advertising `cluster_address`, or locally when it is this instance's own address.
+        fn resolve_entrypoint_at(
+            self: &ServerHandle,
+            cluster_address: KjMaybe<&str>,
+            service_name: &str,
+            entrypoint: KjMaybe<&str>,
+            props: KjOwn<Frankenvalue>,
+            persistent: bool,
+        ) -> Result<Box<SubrequestChannel>>;
         fn resolve_actor_class(
             self: &ServerHandle,
             service_name: &str,
@@ -1231,6 +1290,18 @@ pub mod ffi {
         ) -> Result<Box<ActorClassChannel>>;
         fn resolve_actor(
             self: &ServerHandle,
+            unique_key: &str,
+            id: KjOwn<ActorIdHandle>,
+            persistent: bool,
+        ) -> Result<Box<SubrequestChannel>>;
+        /// `resolve_actor` for a token with a cluster address: the actor of `service`'s class
+        /// `class_name` on the instance advertising `cluster_address`, or locally when it is this
+        /// instance's own address.
+        fn resolve_actor_at(
+            self: &ServerHandle,
+            cluster_address: KjMaybe<&str>,
+            service: KjMaybe<&str>,
+            class_name: KjMaybe<&str>,
             unique_key: &str,
             id: KjOwn<ActorIdHandle>,
             persistent: bool,
@@ -1259,14 +1330,32 @@ pub mod ffi {
             service_name: &str,
             class_name: &str,
             actor_id: &str,
+            routed: bool,
         ) -> Result<Box<SubrequestChannel>>;
-        /// A cluster peer's `getEntrypoint`: a clustered `cache` service, whose requests
-        /// `session` counts.
-        fn resolve_peer_cache(
+        /// A cluster peer's `getEntrypoint`: any service this instance has, a worker's entrypoint
+        /// (the default without one) with `props` bound if given, or a clustered `cache` service;
+        /// its requests `session` counts.
+        fn resolve_peer_service(
             self: &ServerHandle,
             session: &PeerSession,
             service_name: &str,
+            entrypoint: KjMaybe<&str>,
+            props: KjMaybe<KjOwn<Frankenvalue>>,
+            persistent: bool,
         ) -> Result<Box<SubrequestChannel>>;
+        /// A cluster peer's `describeActorNamespace`: whether the service's class has a durable
+        /// namespace and its uniqueKey (empty for ephemeral).
+        fn describe_peer_actor_namespace(
+            self: &ServerHandle,
+            service_name: &str,
+            class_name: &str,
+        ) -> Result<ActorNamespaceDescription>;
+        /// The debug port's `describeActorNamespace`.
+        fn describe_debug_actor_namespace(
+            self: &ServerHandle,
+            service_name: &str,
+            class_name: &str,
+        ) -> Result<ActorNamespaceDescription>;
         /// A session a cluster peer has open here (`ClusterNode`).
         type PeerSession;
 

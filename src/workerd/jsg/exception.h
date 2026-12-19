@@ -230,6 +230,17 @@ constexpr kj::Exception::DetailTypeId ACTOR_RETRY_CLAIM_REJECTED_DETAIL_ID = 0x6
 // array (marker only).
 constexpr kj::Exception::DetailTypeId ACTOR_PREDECESSOR_REJECTED_DETAIL_ID = 0xaef1c0c972f21fe7ull;
 
+// Set on a failure to reach a remote binding's target in a cluster: the address has no live
+// instance, or the connection to it failed. Nothing ran on the target; the caller can repoint the
+// binding and retry. The payload is a zero-length array (marker only).
+constexpr kj::Exception::DetailTypeId REMOTE_TARGET_UNAVAILABLE_DETAIL_ID = 0xd9c916183e0e1abcull;
+
+// Set on a failure to reach a remote binding's target in a cluster: the instance at the address
+// does not serve the bound service or class (it was removed, or never loaded there). Nothing ran
+// on the target; the caller can repoint the binding and retry. The payload is a zero-length array
+// (marker only).
+constexpr kj::Exception::DetailTypeId REMOTE_TARGET_NOT_FOUND_DETAIL_ID = 0x9bc82511811fdc08ull;
+
 // A predecessor rejection keeps its not-delivered marker even though the receiving entrypoint has
 // delivered the request, because the handler or method never ran.
 inline bool isActorPredecessorRejection(const kj::Exception& exception) {

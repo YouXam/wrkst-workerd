@@ -386,6 +386,17 @@ impl Registry {
         self.left.get()
     }
 
+    /// The live instance advertising `address` at the last listing: one that is not draining
+    /// when there is one, the most recently renewed among them.
+    pub fn node_at(&self, address: &str, now_ms: u64) -> Option<String> {
+        let listed = self.listed.borrow();
+        listed
+            .values()
+            .filter(|record| record.expires_ms > now_ms && record.address == address)
+            .max_by_key(|record| (!record.draining, record.expires_ms))
+            .map(|record| record.node.clone())
+    }
+
     /// Whether `node` held a lease past `now_ms` at the last listing. No
     /// I/O: a route checks it on every use.
     pub fn listed_live(&self, node: &str, now_ms: u64) -> bool {

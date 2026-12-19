@@ -663,6 +663,19 @@ impl ActorNamespace {
             .is_some_and(|container| container.is_handed_off())
     }
 
+    /// This instance's cluster address, the service and class, for an actor token that another
+    /// instance can resolve to this namespace; none outside a cluster.
+    fn token_target(&self) -> (Option<String>, Option<String>, Option<String>) {
+        match self.cluster() {
+            Some(node) => (
+                Some(node.own_address().to_owned()),
+                Some(self.service.clone()),
+                Some(self.class_name.clone()),
+            ),
+            None => (None, None, None),
+        }
+    }
+
     /// The `uniqueKey` of a durable namespace; none for an ephemeral one.
     pub fn unique_key(&self) -> Option<&str> {
         match &self.config {
@@ -1048,12 +1061,16 @@ impl Channel for RoutedChannel {
         let unique_key = namespace
             .unique_key()
             .ok_or_else(|| kj::failed!("only durable actors have channel tokens"))?;
+        let (address, service, class_name) = namespace.token_target();
         Ok(ffi::factory_encode_actor_token(
             namespace.factory.raw(),
             unique_key,
             &self.id,
             self.persistent,
             usage,
+            address.as_deref().into(),
+            service.as_deref().into(),
+            class_name.as_deref().into(),
         )?)
     }
 
@@ -2252,12 +2269,16 @@ impl ActorContainer {
             .unique_key()
             .ok_or_else(|| kj::failed!("only durable actors have channel tokens"))?;
         let id = self.id()?;
+        let (address, service, class_name) = ns.token_target();
         Ok(ffi::factory_encode_actor_token(
             ns.factory.raw(),
             unique_key,
             &id,
             persistent,
             usage,
+            address.as_deref().into(),
+            service.as_deref().into(),
+            class_name.as_deref().into(),
         )?)
     }
 }

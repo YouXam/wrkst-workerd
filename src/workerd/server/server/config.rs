@@ -67,6 +67,7 @@ use crate::cluster::SessionService;
 use crate::cluster::not_delivered;
 use crate::listen::loopback::Loopback;
 use crate::loader::WorkerLoaderNamespace;
+use crate::remote;
 use crate::services::DiskDirectoryService;
 use crate::services::assets::Assets;
 use crate::services::bucket::Home;
@@ -1725,6 +1726,7 @@ pub fn lookup_service(
         entrypoint,
         props_json,
         error_context: context,
+        ..
     } = designator;
     let Some(service) = services.get(target) else {
         report.reference_error(
@@ -1808,6 +1810,7 @@ pub fn lookup_actor_class(
         entrypoint,
         props_json,
         error_context: context,
+        ..
     } = designator;
     let Some(service) = services.get(target) else {
         report.reference_error(
@@ -1892,6 +1895,73 @@ impl Server {
         let actor_configs =
             collect_actor_configs(config, factory.experimental(), &report).map_err(capnp_error)?;
 
+        // Joined before the services compile: a binding to another instance's Durable Object
+        // namespace asks that instance for the namespace's uniqueKey while its Worker compiles.
+        let cluster = match cluster_address {
+            Some(address) if config.has_cluster() => {
+                make_cluster(&factory, config, address, &report)?
+            }
+            _ => None,
+        };
+        if let Some(cluster) = &cluster {
+            // Actor databases open only under a lease, which the lease thread keeps from here on,
+            // however long linking takes: it watches the event loop only once the node serves
+            // (`ClusterNode::ready`).
+            cluster
+                .cluster
+                .join()
+                .await
+                .map_err(|e| kj::failed!("joining the cluster: {e}"))?;
+        }
+
+        // The namespaces of remote Durable Object bindings, described by the instances that
+        // serve them (or by the actor configs for this instance's own address).
+        let mut remote_actor_configs = crate::bindings::RemoteNamespaceConfigs::new();
+        for service_conf in config.get_services().map_err(capnp_error)? {
+            let Ok(service::Which::Worker(worker_conf)) = service_conf.which() else {
+                continue;
+            };
+            let worker_conf = worker_conf.map_err(capnp_error)?;
+            let name = text(service_conf.get_name())?;
+            let bindings = crate::remote::collect_remote_namespace_bindings(worker_conf)
+                .map_err(capnp_error)?;
+            if bindings.is_empty() {
+                continue;
+            }
+            match crate::remote::fetch_remote_namespace_configs(
+                cluster.as_ref(),
+                bindings,
+                |service, class| {
+                    let Some(configs) = actor_configs.get(service) else {
+                        return Err(format!("service \"{service}\" is not defined"));
+                    };
+                    match configs.get(class) {
+                        Some(ActorConfig::Durable { unique_key, .. }) => {
+                            Ok(crate::bindings::RemoteNamespaceConfig::Durable {
+                                unique_key: unique_key.clone(),
+                            })
+                        }
+                        Some(ActorConfig::Ephemeral { .. }) => {
+                            Ok(crate::bindings::RemoteNamespaceConfig::Ephemeral)
+                        }
+                        None => Err(format!(
+                            "Worker \"{service}\" has no Durable Object namespace for class \
+                             \"{class}\""
+                        )),
+                    }
+                },
+            )
+            .await
+            {
+                Ok(configs) => {
+                    for (key, config) in configs {
+                        remote_actor_configs.entry(key).or_insert(config);
+                    }
+                }
+                Err(message) => report.service_error(&name, message),
+            }
+        }
+
         // Second pass: the services.
         let mut services = Services::default();
         let mut namespaces_by_unique_key: HashMap<String, UniqueKeyHolder> = HashMap::new();
@@ -1904,6 +1974,7 @@ impl Server {
                 index,
                 service_conf,
                 &actor_configs,
+                &remote_actor_configs,
                 inbound_listeners.remove(&name).unwrap_or_default(),
                 overrides,
                 &report,
@@ -1934,23 +2005,6 @@ impl Server {
             services
                 .configured
                 .insert("internet".to_owned(), Service::Leaf(internet));
-        }
-
-        let cluster = match cluster_address {
-            Some(address) if config.has_cluster() => {
-                make_cluster(&factory, config, address, &report)?
-            }
-            _ => None,
-        };
-        if let Some(cluster) = &cluster {
-            // Actor databases open only under a lease, which the lease thread keeps from here on,
-            // however long linking takes: it watches the event loop only once the node serves
-            // (`ClusterNode::ready`).
-            cluster
-                .cluster
-                .join()
-                .await
-                .map_err(|e| kj::failed!("joining the cluster: {e}"))?;
         }
 
         // Every service exists: wire each worker's Workflows to the engine that runs them.
@@ -2024,6 +2078,7 @@ impl Server {
     /// Resolves everything `worker`'s config names into its channel table. `report` collects the
     /// errors: the server's, for the config's workers, or the admin channel's, for a worker it
     /// adds and hands back the errors of.
+    #[expect(clippy::too_many_lines, reason = "every binding kind, one pass")]
     pub(crate) fn link_worker(
         self: &Rc<Self>,
         name: &str,
@@ -2034,8 +2089,12 @@ impl Server {
             return Err(kj::failed!("service \"{name}\" was already linked"));
         };
         let services = &self.services;
-        let lookup =
-            |designator: &Designator| lookup_service(services, report, Some(name), designator);
+        let lookup = |designator: &Designator| -> Rc<dyn Channel> {
+            match &designator.cluster_address {
+                Some(address) => self.remote_service_channel(designator, address),
+                None => lookup_service(services, report, Some(name), designator),
+            }
+        };
         let lookup_class =
             |designator: &Designator| lookup_actor_class(services, report, Some(name), designator);
 
@@ -2046,7 +2105,18 @@ impl Server {
         for _ in 0..SPECIAL_SUBREQUEST_CHANNEL_COUNT {
             subrequest.push(Rc::clone(&global));
         }
-        subrequest.extend(pending.bindings.subrequest.iter().map(lookup));
+        let mut remote_services: HashMap<u32, Rc<crate::remote::RemoteServiceChannel>> =
+            HashMap::new();
+        for (index, designator) in pending.bindings.subrequest.iter().enumerate() {
+            let channel: Rc<dyn Channel> = if let Some(address) = &designator.cluster_address {
+                let remote = self.remote_service_channel(designator, address);
+                remote_services.insert(index as u32, Rc::clone(&remote));
+                remote
+            } else {
+                lookup(designator)
+            };
+            subrequest.push(channel);
+        }
         // The loopback channels, in the order `ctx.exports` was numbered with.
         for entrypoint in &pending.loopback.subrequest_entrypoints {
             subrequest.push(worker.loopback_entrypoint(entrypoint.as_deref())?);
@@ -2068,8 +2138,28 @@ impl Server {
 
         // A namespace binding whose service or class does not exist was reported by the
         // bindings compiler; its channel stays empty.
-        let mut actor: Vec<Option<Rc<ActorNamespace>>> = Vec::new();
-        for designator in &pending.bindings.actors {
+        let mut actor: Vec<Option<crate::worker::Namespace>> = Vec::new();
+        let mut remote_namespaces: HashMap<usize, Rc<crate::remote::RemoteNamespace>> =
+            HashMap::new();
+        for (index, designator) in pending.bindings.actors.iter().enumerate() {
+            if let Some(address) = &designator.cluster_address {
+                let Some(service) = &designator.service else {
+                    actor.push(None);
+                    continue;
+                };
+                let namespace = crate::remote::RemoteNamespace::new(
+                    Rc::downgrade(self),
+                    crate::remote::RemoteNamespaceTarget {
+                        address: address.clone(),
+                        service: service.clone(),
+                        class_name: designator.class_name.clone(),
+                        unique_key: designator.remote_unique_key.clone(),
+                    },
+                );
+                remote_namespaces.insert(index, Rc::clone(&namespace));
+                actor.push(Some(crate::worker::Namespace::Remote(namespace)));
+                continue;
+            }
             let target = match &designator.service {
                 Some(service) => services
                     .get(service)
@@ -2078,10 +2168,18 @@ impl Server {
                     .cloned(),
                 None => Some(Rc::clone(worker)),
             };
-            actor.push(target.and_then(|target| target.namespace(&designator.class_name)));
+            actor.push(
+                target
+                    .and_then(|target| target.namespace(&designator.class_name))
+                    .map(crate::worker::Namespace::Local),
+            );
         }
         for class_name in &pending.loopback.actor_namespaces {
-            actor.push(worker.namespace(class_name));
+            actor.push(
+                worker
+                    .namespace(class_name)
+                    .map(crate::worker::Namespace::Local),
+            );
         }
 
         let cache = pending.cache_api_outbound.as_ref().map(lookup);
@@ -2104,6 +2202,25 @@ impl Server {
             .map(|designator| self.worker_loader(designator))
             .collect();
 
+        let mut handles: HashMap<String, crate::worker::BindingHandle> = HashMap::new();
+        for (binding, index) in &pending.bindings.service_bindings {
+            if let Some(remote) = remote_services.get(index) {
+                handles.insert(
+                    binding.clone(),
+                    crate::worker::BindingHandle::Service(Rc::clone(remote)),
+                );
+            }
+        }
+        for (binding, index) in &pending.bindings.actor_bindings {
+            if let Some(remote) = remote_namespaces.get(index) {
+                handles.insert(
+                    binding.clone(),
+                    crate::worker::BindingHandle::Namespace(Rc::clone(remote)),
+                );
+            }
+        }
+        worker.set_binding_handles(handles);
+
         worker.link(
             LinkedChannels {
                 first_subrequest: 0,
@@ -2121,6 +2238,26 @@ impl Server {
                 abort_isolate: None,
             },
             storage_path.as_deref(),
+        )
+    }
+
+    /// The channel of a binding that names a service on another cluster instance (or on this one,
+    /// when the address is its own).
+    fn remote_service_channel(
+        self: &Rc<Self>,
+        designator: &Designator,
+        address: &str,
+    ) -> Rc<crate::remote::RemoteServiceChannel> {
+        let props = configured_props(designator.props_json.as_deref());
+        crate::remote::RemoteServiceChannel::new(
+            Rc::downgrade(self),
+            crate::remote::RemoteServiceTarget {
+                address: address.to_owned(),
+                service: designator.service.clone(),
+            },
+            designator.entrypoint.clone(),
+            Some(props),
+            false,
         )
     }
 
@@ -2165,11 +2302,14 @@ impl Server {
     /// (the lookup reported it) or already known to be broken. A worker found broken later is
     /// skipped when a request starts (`WorkerService::start_tail`).
     fn tail(
-        &self,
+        self: &Rc<Self>,
         name: &str,
         designator: &Designator,
         report: &Reporter,
     ) -> Option<Rc<dyn Channel>> {
+        if let Some(address) = &designator.cluster_address {
+            return Some(self.remote_service_channel(designator, address));
+        }
         let channel = lookup_service(&self.services, report, Some(name), designator);
         let target = &designator.service;
         (self.services.contains_key(target) && !report.is_broken(target)).then_some(channel)
@@ -2283,6 +2423,7 @@ async fn make_service(
     index: u32,
     conf: service::Reader<'_>,
     actor_configs: &ActorConfigs,
+    remote_actor_configs: &crate::bindings::RemoteNamespaceConfigs,
     inbound_listeners: Vec<ffi::InboundListener>,
     overrides: &Overrides,
     report: &Reporter,
@@ -2326,6 +2467,7 @@ async fn make_service(
                 index,
                 worker,
                 actor_configs,
+                remote_actor_configs,
                 inbound_listeners,
                 report,
             )
@@ -2403,6 +2545,40 @@ impl ServerHandle {
             })
     }
 
+    /// `resolve_entrypoint` for a token that names a cluster address: the entrypoint of `service`
+    /// on the instance advertising that address (locally when it is this instance's own).
+    pub(crate) fn resolve_entrypoint_at(
+        &self,
+        cluster_address: KjMaybe<&str>,
+        service_name: &str,
+        entrypoint: KjMaybe<&str>,
+        props: KjOwn<Frankenvalue>,
+        persistent: bool,
+    ) -> Result<Box<SubrequestChannel>> {
+        let address: Option<&str> = cluster_address.into();
+        let Some(address) = address else {
+            return self.resolve_entrypoint(service_name, entrypoint, props, persistent);
+        };
+        let server = self.server()?;
+        let entrypoint: Option<&str> = entrypoint.into();
+        // A service this instance has resolves locally, whatever address the token was minted
+        // at: a token of this instance's own service outlives its Worker moving here.
+        if server.graph().contains_key(service_name) {
+            return self.resolve_entrypoint(service_name, entrypoint.into(), props, persistent);
+        }
+        let target = remote::RemoteServiceTarget {
+            address: address.to_owned(),
+            service: service_name.to_owned(),
+        };
+        Ok(SubrequestChannel::new(remote::RemoteServiceChannel::new(
+            Rc::downgrade(&server),
+            target,
+            entrypoint.map(str::to_owned),
+            Some(props),
+            persistent,
+        )))
+    }
+
     pub(crate) fn resolve_actor_class(
         &self,
         service_name: &str,
@@ -2440,6 +2616,45 @@ impl ServerHandle {
                 ));
             }
         };
+        Ok(SubrequestChannel::new(namespace.channel(id, persistent)))
+    }
+
+    /// `resolve_actor` for a token that names a cluster address: the actor of `service`'s class
+    /// `class_name` on the instance advertising that address (locally when it is this instance's
+    /// own).
+    pub(crate) fn resolve_actor_at(
+        &self,
+        cluster_address: KjMaybe<&str>,
+        service: KjMaybe<&str>,
+        class_name: KjMaybe<&str>,
+        unique_key: &str,
+        id: KjOwn<ActorIdHandle>,
+        persistent: bool,
+    ) -> Result<Box<SubrequestChannel>> {
+        let address: Option<&str> = cluster_address.into();
+        let Some(address) = address else {
+            return self.resolve_actor(unique_key, id, persistent);
+        };
+        let service: Option<&str> = service.into();
+        let class_name: Option<&str> = class_name.into();
+        let (Some(service), Some(class_name)) = (service, class_name) else {
+            return Err(remote::remote_target_not_found(
+                "the actor token does not name the target service and class",
+            ));
+        };
+        let server = self.server()?;
+        if let Some(UniqueKeyHolder::Live(namespace)) =
+            server.namespaces_by_unique_key.borrow().get(unique_key)
+        {
+            return Ok(SubrequestChannel::new(namespace.channel(id, persistent)));
+        }
+        let target = remote::RemoteNamespaceTarget {
+            address: address.to_owned(),
+            service: service.to_owned(),
+            class_name: class_name.to_owned(),
+            unique_key: Some(unique_key.to_owned()),
+        };
+        let namespace = remote::RemoteNamespace::new(Rc::downgrade(&server), target);
         Ok(SubrequestChannel::new(namespace.channel(id, persistent)))
     }
 
@@ -2555,43 +2770,155 @@ impl ServerHandle {
         service_name: &str,
         class_name: &str,
         actor_id: &str,
+        routed: bool,
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
-        let namespace = server
-            .debug_service(service_name)
-            .map_err(not_delivered)?
-            .as_worker()
-            .and_then(|worker| worker.namespace(class_name))
-            .filter(|namespace| namespace.cluster().is_some())
-            .ok_or_else(|| {
-                not_delivered(kj::failed!(
-                    "jsg.Error: no clustered Durable Object class \"{class_name}\" in \
-                     \"{service_name}\""
-                ))
-            })?;
-        let id = ffi::actor_id_from_hex(actor_id)?;
+        let Some(service) = server.graph().get(service_name) else {
+            let missing = format!("service \"{service_name}\" is not loaded on this instance");
+            // A routed request followed a leader record here: the Worker was removed (its
+            // record not released yet) or is not loaded yet. Answer moved so the router drops
+            // its route and finds the object where it leads now.
+            if routed {
+                return Err(crate::cluster::moved(&missing));
+            }
+            return Err(not_delivered(remote::remote_target_not_found(&missing)));
+        };
+        let worker = service.as_worker().ok_or_else(|| {
+            not_delivered(remote::remote_target_not_found(&format!(
+                "service \"{service_name}\" has no Durable Object class \"{class_name}\""
+            )))
+        })?;
+        let namespace = worker.namespace(class_name).ok_or_else(|| {
+            not_delivered(remote::remote_target_not_found(&format!(
+                "service \"{service_name}\" has no Durable Object class \"{class_name}\""
+            )))
+        })?;
+        let node = server
+            .cluster()
+            .cloned()
+            .ok_or_else(|| not_delivered(kj::failed!("this instance is not in a cluster")))?;
         let session = Rc::clone(&session.requests);
-        Ok(SubrequestChannel::new(
-            namespace.peer_channel(id, Some(session)),
-        ))
+        if namespace.unique_key().is_some() && namespace.cluster().is_some() {
+            let id = ffi::actor_id_from_hex(actor_id)?;
+            return Ok(SubrequestChannel::new(
+                namespace.peer_channel(id, Some(session)),
+            ));
+        }
+        let channel = match namespace.unique_key() {
+            Some(_) => namespace.channel(ffi::actor_id_from_hex(actor_id)?, false),
+            None => namespace.channel_by_name(actor_id, false),
+        };
+        Ok(SubrequestChannel::new(Rc::new(SessionService {
+            node,
+            session,
+            service: channel,
+        })))
     }
 
-    /// A cluster peer's `getEntrypoint`: a clustered `cache` service, for its messages.
-    pub(crate) fn resolve_peer_cache(
+    /// A cluster peer's `getEntrypoint`: any service or Worker entrypoint this instance has,
+    /// with `props` bound, or a clustered `cache` service; its requests count on `session`.
+    pub(crate) fn resolve_peer_service(
         &self,
         session: &PeerSession,
         service_name: &str,
+        entrypoint: KjMaybe<&str>,
+        props: KjMaybe<KjOwn<Frankenvalue>>,
+        persistent: bool,
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
         let node = server
             .cluster()
-            .filter(|node| node.caches.borrow().contains(service_name))
-            .ok_or_else(|| kj::failed!("jsg.Error: no clustered cache \"{service_name}\""))?;
+            .cloned()
+            .ok_or_else(|| kj::failed!("this instance is not in a cluster"))?;
+        let entrypoint: Option<&str> = entrypoint.into();
+        let props: Option<KjOwn<Frankenvalue>> = props.into();
+        if node.caches.borrow().contains(service_name) {
+            let service = server.debug_service(service_name)?.channel();
+            return Ok(SubrequestChannel::new(Rc::new(SessionService {
+                node,
+                session: Rc::clone(&session.requests),
+                service,
+            })));
+        }
+        let service = server.graph().get(service_name).ok_or_else(|| {
+            remote::remote_target_not_found(&format!(
+                "service \"{service_name}\" is not loaded on this instance"
+            ))
+        })?;
+        let channel: Rc<dyn Channel> = match &service {
+            Service::Worker(worker) => {
+                let props = props.unwrap_or_else(ffi::frankenvalue_new);
+                let Some(channel) = worker.entrypoint(entrypoint, Some(props), persistent) else {
+                    return Err(kj::failed!(
+                        "jsg.Error: Worker \"{service_name}\" does not export an entrypoint \
+                         named \"{}\"",
+                        entrypoint.unwrap_or("default")
+                    ));
+                };
+                channel
+            }
+            service => {
+                if let Some(entrypoint) = entrypoint {
+                    return Err(kj::failed!(
+                        "jsg.Error: Service \"{service_name}\" is not a Worker, so has no named \
+                         entrypoint \"{entrypoint}\""
+                    ));
+                }
+                match props {
+                    Some(props) if !ffi::frankenvalue_is_empty(&props) => {
+                        service.channel().for_props(props, persistent)?
+                    }
+                    _ => service.channel(),
+                }
+            }
+        };
         Ok(SubrequestChannel::new(Rc::new(SessionService {
-            node: Rc::clone(node),
+            node,
             session: Rc::clone(&session.requests),
-            service: server.debug_service(service_name)?.channel(),
+            service: channel,
         })))
+    }
+
+    /// A cluster peer's `describeActorNamespace`.
+    pub(crate) fn describe_peer_actor_namespace(
+        &self,
+        service_name: &str,
+        class_name: &str,
+    ) -> Result<ffi::ActorNamespaceDescription> {
+        let server = self.server()?;
+        namespace_description(&server, service_name, class_name)
+            .map_err(|e| remote::remote_target_not_found(&e))
+    }
+
+    /// The debug port's `describeActorNamespace`.
+    pub(crate) fn describe_debug_actor_namespace(
+        &self,
+        service_name: &str,
+        class_name: &str,
+    ) -> Result<ffi::ActorNamespaceDescription> {
+        let server = self.server()?;
+        namespace_description(&server, service_name, class_name)
+            .map_err(|e| kj::failed!("jsg.Error: {e}"))
+    }
+}
+
+/// Describes the namespace of `service_name`'s class `class_name` on this instance.
+fn namespace_description(
+    server: &Server,
+    service_name: &str,
+    class_name: &str,
+) -> std::result::Result<ffi::ActorNamespaceDescription, String> {
+    match remote::local_namespace_config(server, service_name, class_name)? {
+        crate::bindings::RemoteNamespaceConfig::Durable { unique_key } => {
+            Ok(ffi::ActorNamespaceDescription {
+                durable: true,
+                unique_key,
+            })
+        }
+        crate::bindings::RemoteNamespaceConfig::Ephemeral => Ok(ffi::ActorNamespaceDescription {
+            durable: false,
+            unique_key: String::new(),
+        }),
     }
 }
 

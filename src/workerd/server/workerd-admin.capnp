@@ -36,6 +36,15 @@ struct DispatchScheduledResult {
   }
 }
 
+struct RepointBindingResult {
+  union {
+    ok @0 :Void;
+    notFound @1 :Void;
+    notRemote @2 :Void;
+    error @3 :Text;
+  }
+}
+
 struct WorkerCpu {
   # One Worker service's cumulative CPU time spent running its JavaScript: the time its isolate
   # was held under lock, on the threads that served it, since this process compiled the service.
@@ -93,4 +102,13 @@ interface WorkerdAdmin {
   # loop. `noHandler` answers a Worker whose default entrypoint does not export scheduled().
   dispatchScheduled @3 (serviceName :Text, scheduledTimeMs :Int64, cron :Text, deadlineMs :UInt32)
       -> (result :DispatchScheduledResult);
+
+  # Points a remote binding of Worker `serviceName`, named `bindingName`, at `targetService` on the
+  # instance advertising `address` in the cluster. The binding must have been configured with a
+  # `clusterAddress` (a service binding or a Durable Object namespace binding). Requests already
+  # started, open WebSockets and existing stubs keep their old target; new requests and stubs go
+  # to the new one. The Worker is not reloaded. `notRemote` answers a binding without a cluster
+  # address.
+  repointBinding @4 (serviceName :Text, bindingName :Text, targetService :Text, address :Text)
+      -> (result :RepointBindingResult);
 }
