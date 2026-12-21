@@ -625,6 +625,15 @@ impl Registry {
             .collect()
     }
 
+    /// Whether `node` is live and advertises `namespace` at `now_ms`, as of
+    /// the last listing, whether or not it drains: a draining node still
+    /// holds and hands off the objects it leads.
+    pub fn advertises(&self, node: &str, namespace: &str, now_ms: u64) -> bool {
+        self.listed.borrow().get(node).is_some_and(|record| {
+            record.expires_ms > now_ms && record.namespaces.iter().any(|ns| ns == namespace)
+        })
+    }
+
     /// Whether `node` is a live, non-draining holder of `namespace` at
     /// `now_ms`, as of the last listing.
     pub fn holds(&self, node: &str, namespace: &str, now_ms: u64) -> bool {

@@ -889,6 +889,25 @@ export default {
     def alarm_source(self, label):
         return self.ALARM_SOURCE.replace("{label}", label)
 
+    def mover_source(self, label):
+        return f"""
+import {{ DurableObject }} from 'cloudflare:workers';
+export class Mover extends DurableObject {{
+  async fetch(request) {{
+    const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+    await this.ctx.storage.put("n", n);
+    return new Response("{label}:" + n);
+  }}
+}}
+export default {{
+  fetch(request, env) {{
+    const url = new URL(request.url);
+    const id = url.searchParams.get("id") || "one";
+    return env.COUNTER.get(env.COUNTER.idFromName(id)).fetch(request);
+  }}
+}};
+"""
+
     def bucket_keys(self, root):
         keys = []
         objects = os.path.join(root, "bucket", "objects")
@@ -943,6 +962,14 @@ export default {
             for key in self.bucket_keys(root)
             if self.bucket_key_name(key).startswith(prefix)
         ]
+
+    def leader_records(self, root):
+        records = {}
+        for key in self.bucket_keys(root):
+            name = self.bucket_key_name(key)
+            if name.startswith("do/") and name.endswith("/leader.json"):
+                records[name] = json.loads(self.bucket_object(root, key))
+        return records
 
     def wait_for_alarm_files(self, root, node_id, timeout=6):
         deadline = time.time() + timeout
@@ -1158,6 +1185,86 @@ export default {{
             status, text = request(first.port, "Mover", f"/?id={obj}")
             self.assertEqual(status, 200)
             self.assertTrue(text.startswith("A:"), text)
+
+    def test_moved_objects_are_claimed_when_target_removed_before_opening(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source_a = self.write_source(root, "mover-drop-a.js", self.mover_source("A"))
+        source_b = self.write_source(root, "mover-drop-b.js", self.mover_source("B"))
+        objects = [f"obj{i}" for i in range(8)]
+        hot = objects[:4]
+        self.add(first, f"do Mover mm-drop tenant/MoverDrop {source_a}")
+        self.add(second, f"do Mover mm-drop tenant/MoverDrop {source_b}")
+        for obj in objects:
+            self.assertEqual(request(first.port, "MoverDrop", f"/?id={obj}"), (200, "A:1"))
+        for obj in hot:
+            self.assertEqual(request(first.port, "MoverDrop", f"/?id={obj}"), (200, "A:2"))
+        self.assertEqual(
+            first.admin_call(f"move tenant/MoverDrop 0.5 {second.address}"), "moved 4"
+        )
+        # Remove the target before it ever opens the moved objects.
+        self.assertEqual(second.admin_call("remove tenant/MoverDrop"), "removed")
+        first_id = self.node_id(root, first)
+        started = time.time()
+        for obj in objects:
+            expected = "A:3" if obj in hot else "A:2"
+            self.assertEqual(
+                request(first.port, "MoverDrop", f"/?id={obj}", timeout=5),
+                (200, expected),
+            )
+        self.assertLess(time.time() - started, 4.0)
+        self.assertTrue(
+            all(r.get("node") == first_id for r in self.leader_records(root).values())
+        )
+
+    def test_moved_objects_survive_target_removal_and_worker_replacement(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source_a = self.write_source(root, "mover-flip-a.js", self.mover_source("A"))
+        source_b = self.write_source(root, "mover-flip-b.js", self.mover_source("B"))
+        source_v2 = self.write_source(root, "mover-flip-v2.js", self.mover_source("C"))
+        objects = [f"obj{i}" for i in range(8)]
+        self.add(first, f"do Mover mm-flip tenant/Flip {source_a}")
+        self.add(second, f"do Mover mm-flip tenant/Flip {source_b}")
+        for obj in objects:
+            self.assertEqual(request(first.port, "Flip", f"/?id={obj}"), (200, "A:1"))
+        self.assertEqual(
+            first.admin_call(f"move tenant/Flip 0.5 {second.address}"), "moved 4"
+        )
+        time.sleep(0.2)
+        self.assertEqual(second.admin_call("remove tenant/Flip"), "removed")
+        self.assertEqual(first.admin_call("remove tenant/Flip"), "removed")
+        self.add(first, f"do Mover mm-flip tenant/Flip {source_v2}")
+        started = time.time()
+        for obj in objects:
+            self.assertEqual(
+                request(first.port, "Flip", f"/?id={obj}", timeout=5),
+                (200, "C:2"),
+            )
+        self.assertLess(time.time() - started, 4.0)
+
+    def test_move_actors_to_a_removing_member_moves_nothing(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source_a = self.write_source(root, "mover-rm-a.js", self.mover_source("A"))
+        source_b = self.write_source(root, "mover-rm-b.js", self.mover_source("B"))
+        objects = [f"obj{i}" for i in range(4)]
+        self.add(first, f"do Mover mm-rm tenant/MoverRm {source_a}")
+        self.add(second, f"do Mover mm-rm tenant/MoverRm {source_b}")
+        for obj in objects:
+            self.assertEqual(request(first.port, "MoverRm", f"/?id={obj}"), (200, "A:1"))
+        self.assertEqual(second.admin_call("remove tenant/MoverRm"), "removed")
+        self.assertEqual(
+            first.admin_call(f"move tenant/MoverRm 0.5 {second.address}"), "unavailable"
+        )
+        first_id = self.node_id(root, first)
+        second_id = self.node_id(root, second)
+        records = self.leader_records(root)
+        self.assertTrue(records)
+        self.assertTrue(all(r.get("node") == first_id for r in records.values()))
+        self.assertNotIn(second_id, [r.get("node") for r in records.values()])
+        for obj in objects:
+            self.assertEqual(request(first.port, "MoverRm", f"/?id={obj}"), (200, "A:2"))
 
 if __name__ == "__main__":
     unittest.main()

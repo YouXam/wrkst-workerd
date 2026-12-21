@@ -337,8 +337,9 @@ impl Sim {
             },
             key: Vec::new(),
         };
-        self.clusters
-            .push(Cluster::over(self.dst.bucket.clone(), setup));
+        let cluster = Cluster::over(self.dst.bucket.clone(), setup);
+        cluster.add_namespace_assignment(&crate::namespace_hash(NS));
+        self.clusters.push(cluster);
         let placed = RefCell::default();
         self.files.push(Rc::new(Files { dir, placed }));
         self.world.borrow_mut().nodes.push(Node {

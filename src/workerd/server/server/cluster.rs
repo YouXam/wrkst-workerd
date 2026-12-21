@@ -680,12 +680,18 @@ impl ClusterNode {
     }
 
     /// Drops `unique_key`'s namespace from this instance: it advertises the
-    /// namespace no more (from its next record, published now), and forgets
-    /// the namespace map entry.
+    /// namespace no more from its next record, and forgets the namespace map
+    /// entry. Callers that can wait publish the record (`publish_namespaces`);
+    /// `forget_namespace_publishing` does it in the background.
     pub fn forget_namespace(&self, unique_key: &str) {
         let hash = cluster::namespace_hash(unique_key);
         self.namespaces.borrow_mut().remove(&hash);
         self.cluster.remove_namespace_assignment(&hash);
+    }
+
+    /// `forget_namespace`, publishing the record in the background.
+    pub fn forget_namespace_publishing(&self, unique_key: &str) {
+        self.forget_namespace(unique_key);
         let cluster = Rc::clone(&self.cluster);
         self.factory
             .spawn_detached(async move { cluster.publish().await });

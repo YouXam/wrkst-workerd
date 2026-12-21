@@ -366,7 +366,7 @@ impl Server {
             if let Some(node) = self.cluster() {
                 for (_, namespace) in worker.namespaces() {
                     if let Some(unique_key) = namespace.unique_key() {
-                        node.forget_namespace(unique_key);
+                        node.forget_namespace_publishing(unique_key);
                     }
                 }
             }
@@ -693,6 +693,13 @@ impl Server {
         );
         worker.begin_removal();
         self.drain_removed_worker(Rc::clone(worker), handoff);
+        // Publish the dropped namespaces before answering, so a peer moving
+        // objects to this instance after the removal sees that it no longer
+        // holds them. The drain is already running, so a cancelled request
+        // leaves the removal to finish.
+        if let Some(node) = self.cluster() {
+            node.publish_namespaces().await;
+        }
         Ok(RemoveWorkerOutcome::removed())
     }
 

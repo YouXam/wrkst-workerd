@@ -117,9 +117,11 @@ fn a_live_peer_at_our_address_keeps_its_objects() {
         let store = Bucket::memory("");
         let bucket = store.at("cluster");
         let us = Rc::new(Registry::new(bucket.clone(), "us", "us:1", TTL).started_ms(1_000));
+        us.add_namespace(&crate::namespace_hash("ns"));
         us.renew(1_000).await.unwrap();
         let us_lead = Leadership::new(bucket.clone(), Rc::clone(&us));
         let peer = Rc::new(Registry::new(bucket.clone(), "peer", "us:1", TTL));
+        peer.add_namespace(&crate::namespace_hash("ns"));
         peer.renew(2_000).await.unwrap();
         let peer_lead = Leadership::new(bucket, peer);
         assert_eq!(
@@ -855,6 +857,53 @@ fn transfer_names_the_target_and_the_target_recovers_the_epoch() {
         };
         assert_eq!((next.epoch, next.recover), (2, Some(1)));
         assert!(b_lead.open("ns", "x", 2).await.unwrap());
+    });
+}
+
+#[test]
+fn a_leader_record_naming_a_non_holder_is_claimed_by_a_holder() {
+    block_on(async {
+        let store = Bucket::memory("");
+        let (a, a_lead) = node(&store, "a");
+        let (b, _) = node_holding(&store, "b", false);
+        a.renew(0).await.unwrap();
+        b.renew(0).await.unwrap();
+        a.peers(0).await.unwrap();
+        let bucket = store.at("cluster");
+        let held = record("b", 1, 1);
+        bucket
+            .put(
+                &leader_key("ns", "x"),
+                serde_json::to_vec(&held).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(a_lead.acquire_or_route("ns", "x", 1).await.unwrap(), led(2));
+        assert_eq!(record_of(&store, "x").await, record("a", 2, 1));
+    });
+}
+
+#[test]
+fn a_route_to_a_node_that_dropped_the_namespace_is_not_used() {
+    block_on(async {
+        let store = Bucket::memory("");
+        let (a, a_lead) = node(&store, "a");
+        let (b, b_lead) = node(&store, "b");
+        a.renew(0).await.unwrap();
+        b.renew(0).await.unwrap();
+        assert_eq!(b_lead.acquire_or_route("ns", "x", 0).await.unwrap(), led(1));
+        assert!(b_lead.open("ns", "x", 1).await.unwrap());
+        a.peers(0).await.unwrap();
+        assert_eq!(
+            a_lead.acquire_or_route("ns", "x", 1).await.unwrap(),
+            route_to("b")
+        );
+        b.remove_namespace(&crate::namespace_hash("ns"));
+        b.renew(1).await.unwrap();
+        a.peers(2).await.unwrap();
+        assert_eq!(a_lead.acquire_or_route("ns", "x", 2).await.unwrap(), led(2));
+        assert_eq!(record_of(&store, "x").await, record("a", 2, 1));
     });
 }
 

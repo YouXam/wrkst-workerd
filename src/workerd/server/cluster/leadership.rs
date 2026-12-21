@@ -206,6 +206,26 @@ impl Leadership {
         claim
     }
 
+    /// The record of `node` while it is live and still holds `namespace`;
+    /// none when it is dead or no longer holds the namespace. Read now, so a
+    /// live node that dropped the namespace is not routed to (or believed to
+    /// lead) even before this node's next listing.
+    async fn holder_record(
+        &self,
+        node: &str,
+        namespace: &str,
+        now_ms: u64,
+    ) -> Result<Option<NodeRecord>> {
+        let hash = crate::namespace_hash(namespace);
+        let Some(record) = self.registry.live_now(node, now_ms).await? else {
+            return Ok(None);
+        };
+        if !record.namespaces.iter().any(|ns| ns == &hash) {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
     async fn claim(
         &self,
         namespace: &str,
@@ -214,6 +234,7 @@ impl Leadership {
         now_ms: u64,
     ) -> Result<Claim> {
         let me = self.registry.node();
+        let hash = crate::namespace_hash(namespace);
         // A route whose node a stale listing no longer shows: its own record
         // decides, not the object's. With the bucket out of reach, the route
         // stands: nobody can take the object over without the bucket, and its
@@ -226,20 +247,25 @@ impl Leadership {
         {
             self.registry.live(&node, now_ms).await?;
         }
-        if let Some(route) = self.routes.borrow_mut().get_mut(&key)
-            && (stalled || self.registry.listed_live(&route.node, now_ms))
-        {
+        let cached = self.routes.borrow().get(&key).and_then(|route| {
+            let live = stalled
+                || (self.registry.listed_live(&route.node, now_ms)
+                    && self.registry.advertises(&route.node, &hash, now_ms));
+            live.then(|| (route.node.clone(), route.address.clone(), route.read_ms))
+        });
+        if let Some((node, address, read_ms)) = cached {
             // One refresh per interval: the first use past it takes it.
-            let stale = now_ms >= route.read_ms + ROUTE_REFRESH_MS;
-            if stale {
+            let stale = now_ms >= read_ms + ROUTE_REFRESH_MS;
+            if stale && let Some(route) = self.routes.borrow_mut().get_mut(&key) {
                 route.read_ms = now_ms;
             }
             return Ok(Claim::Route {
-                node: route.node.clone(),
-                address: route.address.clone(),
+                node,
+                address,
                 stale,
             });
         }
+        self.routes.borrow_mut().remove(&key);
         for _ in 0..ATTEMPTS {
             let (previous, guard) = match self.bucket.get(&key).await? {
                 None => (LeaderRecord::default(), Guard::Absent),
@@ -257,10 +283,8 @@ impl Leadership {
                     }
                     let peer = if record.node.is_empty() || record.node == me {
                         None
-                    } else if refused == Some(record.node.as_str()) {
-                        self.registry.live_now(&record.node, now_ms).await?
                     } else {
-                        self.registry.live(&record.node, now_ms).await?
+                        self.holder_record(&record.node, namespace, now_ms).await?
                     };
                     if let Some(peer) = peer {
                         // An earlier process at our address, restarted before
@@ -452,7 +476,7 @@ impl Leadership {
         let peer = if node.is_empty() || node == self.registry.node() {
             None
         } else {
-            self.registry.live(&node, now_ms).await?
+            self.holder_record(&node, namespace, now_ms).await?
         };
         match peer {
             Some(peer) => drop(self.route(key, peer, now_ms)),
