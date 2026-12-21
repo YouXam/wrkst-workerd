@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -47,6 +48,7 @@ use crate::leader::Leaders;
 use crate::leadership::Led;
 use crate::local::Local;
 use crate::namespace_hash;
+use crate::registry::NamespaceSet;
 use crate::registry::Unreachable;
 use crate::s3::S3;
 
@@ -56,8 +58,8 @@ const FORMAT: &str = "v1";
 /// Claims a new object retries when another node opened it first.
 const FRESH_ATTEMPTS: usize = 3;
 
-/// How often each node looks for orphaned alarms (`alarms::Index::round`).
-const ORPHANS_EVERY_MS: u64 = 60 * 60 * 1000;
+/// How often each node cleans up expired alarm-adoption claims.
+const CLAIMS_EVERY_MS: u64 = 60 * 60 * 1000;
 
 /// How often `peer_unreachable` reads an unreachable peer's record while it waits for the record
 /// to become endable.
@@ -132,15 +134,17 @@ impl Cluster {
         fence: Fence,
         within: Within,
     ) -> Result<Rc<Self>> {
+        let namespaces = NamespaceSet::default();
         let lessee = Lessee::Thread(keeper::Thread::spawn(
             open,
             setup.node.clone(),
             setup.address.clone(),
+            Arc::clone(&namespaces),
             setup.timing,
             fence,
             within,
         )?);
-        Ok(Self::with(bucket, setup, |_| lessee))
+        Ok(Self::with(bucket, setup, &namespaces, |_| lessee))
     }
 
     /// Over `bucket`, not the one `setup` names, its lease kept by whoever
@@ -148,7 +152,8 @@ impl Cluster {
     #[cfg(test)]
     pub(crate) fn over(bucket: Bucket, setup: Setup) -> Rc<Self> {
         let timing = setup.timing;
-        Self::with(bucket.clone(), setup, |registry| {
+        let namespaces = NamespaceSet::default();
+        Self::with(bucket.clone(), setup, &namespaces, |registry| {
             Lessee::Here(Keeper::new(bucket, Rc::clone(registry), timing))
         })
     }
@@ -156,6 +161,7 @@ impl Cluster {
     fn with(
         bucket: Bucket,
         setup: Setup,
+        namespaces: &NamespaceSet,
         lessee: impl FnOnce(&Rc<Registry>) -> Lessee,
     ) -> Rc<Self> {
         let registry = Registry::new(
@@ -168,14 +174,15 @@ impl Cluster {
             registry
                 .contended_pause(ms(setup.timing.contended_pause_ms))
                 .suspect_ms(setup.timing.suspect_ms)
-                .started_ms(now_ms()),
+                .started_ms(now_ms())
+                .shared_namespaces(Arc::clone(namespaces)),
         );
         Rc::new(Self {
             alarms: Index::new(
                 bucket.clone(),
                 &setup.node,
                 2 * setup.timing.lease_ms,
-                ORPHANS_EVERY_MS,
+                CLAIMS_EVERY_MS,
             ),
             leaders: Leaders::new(bucket.clone()),
             leadership: Leadership::new(bucket.clone(), registry.clone()),
@@ -198,6 +205,61 @@ impl Cluster {
 
     pub fn node(&self) -> &str {
         self.registry.node()
+    }
+
+    /// Adds `namespace` (its hash) to what this node's record advertises.
+    pub fn add_namespace_assignment(&self, namespace: &str) {
+        self.registry.add_namespace(namespace);
+    }
+
+    /// Drops `namespace` (its hash) from what this node's record advertises.
+    pub fn remove_namespace_assignment(&self, namespace: &str) {
+        self.registry.remove_namespace(namespace);
+    }
+
+    /// Renews this node's record now, then lists the peers: publishes the
+    /// namespaces it holds and refreshes the listing of who holds which.
+    pub async fn publish(&self) {
+        self.lessee.publish().await;
+        let timing = self.timing;
+        let _ = self.list_round(&timing).await;
+    }
+
+    /// The live, non-draining nodes holding `namespace` (its hash), as of
+    /// this node's last listing.
+    pub fn holders(&self, namespace: &str, now_ms: u64) -> Vec<String> {
+        self.registry.holders(namespace, now_ms)
+    }
+
+    /// Whether `node` is a live, non-draining holder of `namespace`.
+    pub fn is_holder(&self, node: &str, namespace: &str, now_ms: u64) -> bool {
+        self.registry.holds(node, namespace, now_ms)
+    }
+
+    /// The address of the holder of `namespace` that `object` hashes to,
+    /// other than `excluding`; none when there is none.
+    pub fn holder_address(
+        &self,
+        namespace: &str,
+        object: &str,
+        excluding: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        let holders = self.registry.holders(namespace, now_ms);
+        let node = cluster_logic::handoff::successor(
+            object,
+            holders
+                .iter()
+                .map(String::as_str)
+                .filter(|node| *node != excluding),
+        )?;
+        self.registry.address(node)
+    }
+
+    /// Whether the live, non-draining instance at `address` advertises
+    /// `namespace`.
+    pub fn address_holds(&self, address: &str, namespace: &str, now_ms: u64) -> bool {
+        self.registry.address_holds(address, namespace, now_ms)
     }
 
     /// Renews this node's record as of `now_ms`, on this thread.
@@ -308,15 +370,44 @@ impl Cluster {
     /// next leader reads the files a compaction deletes. The caller bounds
     /// the wait.
     pub async fn release_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        while self.leaders.busy(ns, actor) {
-            tokio::time::sleep(BUSY_POLL).await;
-        }
+        self.await_idle(ns, actor).await;
         let released = self.leadership.release(ns, actor, epoch).await?;
         if released {
             self.leaders.forget(ns, actor);
             tracing::info!("cluster: {ns}/{actor} epoch {epoch} handed off");
         }
         Ok(released)
+    }
+
+    /// Hands off an object this instance stopped to `target` specifically: upload what the
+    /// bucket lacks, then write the leader record naming `target` at the next epoch, which
+    /// recovers this one. The target opens the object from the bucket when a request reaches
+    /// it, and this instance routes there rather than claiming it again. Answers whether the
+    /// record was written.
+    pub async fn hand_off_actor_to(
+        &self,
+        ns: &str,
+        actor: &str,
+        epoch: u64,
+        target: &str,
+    ) -> Result<bool> {
+        self.leaders.retire(ns, actor);
+        self.leaders.evict(ns, actor, epoch).await;
+        self.await_idle(ns, actor).await;
+        let moved = self.leadership.transfer(ns, actor, epoch, target).await?;
+        if moved {
+            self.leaders.forget(ns, actor);
+            tracing::info!("cluster: {ns}/{actor} epoch {epoch} moved to {target}");
+        }
+        Ok(moved)
+    }
+
+    /// Waits until no capture, eviction or compaction of the object is in flight here: the
+    /// next leader reads the files a compaction deletes.
+    async fn await_idle(&self, ns: &str, actor: &str) {
+        while self.leaders.busy(ns, actor) {
+            tokio::time::sleep(BUSY_POLL).await;
+        }
     }
 
     /// Gives up on handing off an object this draining instance failed to
@@ -450,11 +541,11 @@ impl Cluster {
         self.alarms.round(&self.registry, now_ms, adopted).await;
     }
 
-    /// Takes over every alarm index entry of `ns` (its `namespace_hash`) from any node, for
-    /// whoever now serves it (`alarms::Index::adopt_namespace`).
-    pub async fn adopt_alarms(&self, ns: &str, adopted: impl FnMut(Adopted)) {
+    /// Takes over the alarm index entries of `ns` (its `namespace_hash`) that no live
+    /// holder keeps, for the holders that now serve it (`alarms::Index::adopt_namespace`).
+    pub async fn adopt_alarms(&self, ns: &str, now_ms: u64, adopted: impl FnMut(Adopted)) {
         self.alarms
-            .adopt_namespace(&namespace_hash(ns), adopted)
+            .adopt_namespace(&namespace_hash(ns), &self.registry, now_ms, adopted)
             .await;
     }
 

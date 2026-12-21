@@ -675,7 +675,26 @@ impl ClusterNode {
 
     pub fn add_namespace(&self, unique_key: &str, namespace: Weak<ActorNamespace>) {
         let hash = cluster::namespace_hash(unique_key);
+        self.cluster.add_namespace_assignment(&hash);
         self.namespaces.borrow_mut().insert(hash, namespace);
+    }
+
+    /// Drops `unique_key`'s namespace from this instance: it advertises the
+    /// namespace no more (from its next record, published now), and forgets
+    /// the namespace map entry.
+    pub fn forget_namespace(&self, unique_key: &str) {
+        let hash = cluster::namespace_hash(unique_key);
+        self.namespaces.borrow_mut().remove(&hash);
+        self.cluster.remove_namespace_assignment(&hash);
+        let cluster = Rc::clone(&self.cluster);
+        self.factory
+            .spawn_detached(async move { cluster.publish().await });
+    }
+
+    /// Renews this instance's record now with the namespaces it holds, and
+    /// lists the peers.
+    pub async fn publish_namespaces(&self) {
+        self.cluster.publish().await;
     }
 
     /// Takes over the alarm index entries of `unique_key`'s namespace from any node, scheduling
@@ -687,7 +706,9 @@ impl ClusterNode {
                 tracing::warn!("scheduling an adopted alarm: {}", e.description());
             }
         };
-        self.cluster.adopt_alarms(unique_key, schedule).await;
+        self.cluster
+            .adopt_alarms(unique_key, cluster::now_ms(), schedule)
+            .await;
     }
 
     /// Forgets this node's alarm index entries for `unique_key`'s namespace, which a removed
@@ -815,6 +836,21 @@ impl ClusterNode {
     /// The address peers dial, which this instance answers for.
     pub fn own_address(&self) -> &str {
         &self.advertise
+    }
+
+    /// Where an actor token minted at `address` for `unique_key` should go
+    /// now: `address` while its live instance advertises the namespace,
+    /// otherwise a live holder of it (deterministically by `actor_key`).
+    /// The caller resolves a namespace this instance holds locally first.
+    pub fn actor_target_address(&self, address: &str, unique_key: &str, actor_key: &str) -> String {
+        let now = cluster::now_ms();
+        let hash = cluster::namespace_hash(unique_key);
+        if address != self.advertise && self.cluster.address_holds(address, &hash, now) {
+            return address.to_owned();
+        }
+        self.cluster
+            .holder_address(&hash, actor_key, self.cluster.node(), now)
+            .unwrap_or_else(|| address.to_owned())
     }
 
     /// The live instance advertising `address`; this instance for its own address.
@@ -1195,6 +1231,27 @@ impl Led {
                 Ok(released) => released,
                 Err(e) => {
                     tracing::warn!("cluster: handing off {namespace}/{actor}: {e}");
+                    false
+                }
+            }
+        }
+    }
+
+    /// Hands the object off to `target` once it stopped: uploads what the bucket lacks, then
+    /// writes the leader record naming `target` at the next epoch. Answers whether it moved.
+    pub fn hand_off_to(self, target: String) -> impl Future<Output = bool> + use<> {
+        self.evict.set(false);
+        let cluster = Rc::clone(&self.node.cluster);
+        let (namespace, actor, epoch) = (self.namespace.clone(), self.actor.clone(), self.epoch);
+        drop(self);
+        async move {
+            match cluster
+                .hand_off_actor_to(&namespace, &actor, epoch, &target)
+                .await
+            {
+                Ok(moved) => moved,
+                Err(e) => {
+                    tracing::warn!("cluster: moving {namespace}/{actor} to {target}: {e}");
                     false
                 }
             }

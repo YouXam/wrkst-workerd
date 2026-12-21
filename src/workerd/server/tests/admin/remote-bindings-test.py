@@ -10,8 +10,10 @@ minted on one node and decoded on another.
 """
 
 import base64
+import json
 import os
 import select
+import signal
 import shutil
 import socket
 import struct
@@ -45,7 +47,7 @@ const config :Workerd.Config = (
     address = "127.0.0.1:0",
     key = "test-cluster-shared-secret-of-32-bytes",
     stopTimeoutMs = 10000,
-    unsafeTimeDivisor = 4,
+    unsafeTimeDivisor = {divisor},
   ),
 );
 """
@@ -143,7 +145,7 @@ def ws_read_text(sock, rest=b""):
 
 
 class Node:
-    def __init__(self, root, name, bucket):
+    def __init__(self, root, name, bucket, divisor=4):
         self.name = name
         self.port = free_port()
         self.cluster_port = free_port()
@@ -152,7 +154,7 @@ class Node:
         os.makedirs(self.disk)
         config = os.path.join(root, f"{name}.wd-test")
         with open(config, "w") as f:
-            f.write(CONFIG.format(bucket=bucket))
+            f.write(CONFIG.format(bucket=bucket, divisor=divisor))
         self.stderr = open(os.path.join(root, f"{name}.stderr"), "w")
         ours, theirs = socket.socketpair()
         self.admin = subprocess.Popen(
@@ -227,14 +229,14 @@ class Node:
 
 
 class RemoteBindingsTest(unittest.TestCase):
-    def cluster(self, count=2):
+    def cluster(self, count=2, divisor=4):
         root = tempfile.mkdtemp(prefix="remote-bindings-")
         self.addCleanup(shutil.rmtree, root, True)
         bucket = os.path.join(root, "bucket")
         os.makedirs(bucket)
         nodes = []
         for index in range(count):
-            node = Node(root, f"node{index}", bucket)
+            node = Node(root, f"node{index}", bucket, divisor=divisor)
             self.addCleanup(node.stop)
             nodes.append(node)
         for node in nodes:
@@ -833,6 +835,329 @@ export default {
         self.assertEqual(request(second.port, "Btoken", "/use-actor"), (200, "peer:1"))
         self.assertEqual(request(second.port, "Btoken", "/use-actor"), (200, "peer:2"))
 
+
+
+    # =================================================================================
+    # Multi-member Durable Object workers (T72d3)
+
+    ALARM_SOURCE = """
+import { DurableObject } from 'cloudflare:workers';
+export class Alarm extends DurableObject {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path === "/set-alarm") {
+      const ms = Number(url.searchParams.get("ms") ?? 1000);
+      await this.ctx.storage.setAlarm(Date.now() + ms);
+      return new Response("set");
+    }
+    if (path === "/stats") {
+      const n = (await this.ctx.storage.get("n")) ?? 0;
+      const fired = (await this.ctx.storage.get("fired")) ?? 0;
+      return new Response(JSON.stringify({ n, fired }));
+    }
+    if (path === "/mark") {
+      const fired = ((await this.ctx.storage.get("fired")) ?? 0) + 1;
+      await this.ctx.storage.put("fired", fired);
+      return new Response(String(fired));
+    }
+    if (path === "/inc") {
+      const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+      await this.ctx.storage.put("n", n);
+      return new Response("{label}:" + n);
+    }
+    return new Response("alarm:" + path);
+  }
+  async alarm() {
+    const fired = ((await this.ctx.storage.get("fired")) ?? 0) + 1;
+    await this.ctx.storage.put("fired", fired);
+    const watch = this.env.COUNTER.get(this.env.COUNTER.idFromName("watch"));
+    await watch.fetch("http://do/mark");
+  }
+}
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const delay = Number(url.searchParams.get("delay") ?? 0);
+    if (delay) await scheduler.wait(delay);
+    const id = url.searchParams.get("id") || "one";
+    return env.COUNTER.get(env.COUNTER.idFromName(id)).fetch(request);
+  }
+};
+"""
+
+    def alarm_source(self, label):
+        return self.ALARM_SOURCE.replace("{label}", label)
+
+    def bucket_keys(self, root):
+        keys = []
+        objects = os.path.join(root, "bucket", "objects")
+        for name in os.listdir(objects):
+            try:
+                with open(os.path.join(objects, name)) as f:
+                    meta = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            key = meta.get("key")
+            if key is not None:
+                keys.append(key)
+        return keys
+
+    def bucket_object(self, root, key):
+        import hashlib
+
+        name = hashlib.md5(key.encode()).hexdigest()
+        with open(os.path.join(root, "bucket", "objects", name)) as f:
+            meta = json.load(f)
+        blobs = meta.get("blobs") or []
+        if not blobs:
+            return b""
+        with open(os.path.join(root, "bucket", "blobs", blobs[0][0]), "rb") as f:
+            return f.read()
+
+    def bucket_key_name(self, key):
+        return key.removeprefix("v1/")
+
+    def bucket_nodes(self, root):
+        ids = {}
+        for key in self.bucket_keys(root):
+            name = self.bucket_key_name(key)
+            if name.startswith("nodes/") and name.endswith(".json"):
+                record = json.loads(self.bucket_object(root, key))
+                ids[record.get("address")] = record.get("node")
+        return ids
+
+    def node_id(self, root, node):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            found = self.bucket_nodes(root).get(node.address)
+            if found:
+                return found
+            time.sleep(0.05)
+        self.fail(f"{node.name} has no node record")
+
+    def alarm_files(self, root, node_id):
+        prefix = f"alarms/{node_id}/"
+        return [
+            key
+            for key in self.bucket_keys(root)
+            if self.bucket_key_name(key).startswith(prefix)
+        ]
+
+    def wait_for_alarm_files(self, root, node_id, timeout=6):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.alarm_files(root, node_id):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def alarm_count(self, node, obj_id="watch", timeout=10):
+        deadline = time.time() + timeout
+        last = 0
+        while time.time() < deadline:
+            status, text = request(node.port, "Alarm", f"/stats?id={obj_id}")
+            if status == 200:
+                last = json.loads(text)["fired"]
+                if last > 0:
+                    return last
+            time.sleep(0.2)
+        return last
+
+    def test_second_member_joining_does_not_take_alarms(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source = self.write_source(root, "alarm.js", self.alarm_source("A"))
+        self.add(first, f"do Alarm mm-alarm tenant/Alarm {source}")
+        self.assertEqual(request(first.port, "Alarm", "/set-alarm?id=one&ms=60000"), (200, "set"))
+        first_id = self.node_id(root, first)
+        second_id = self.node_id(root, second)
+        self.assertTrue(self.wait_for_alarm_files(root, first_id), "first member indexed no alarm")
+        # Adding the same DO Worker on a second member must not move the live holder's alarms.
+        self.add(second, f"do Alarm mm-alarm tenant/Alarm {source}")
+        time.sleep(0.5)
+        self.assertTrue(self.alarm_files(root, first_id), "first member lost its alarm entries")
+        self.assertEqual(self.alarm_files(root, second_id), [])
+
+    def test_alarm_set_on_removed_member_fires_on_remaining_holder(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source = self.write_source(root, "alarm.js", self.alarm_source("A"))
+        self.add(first, f"do Alarm mm-alarm tenant/Alarm {source}")
+        self.add(second, f"do Alarm mm-alarm tenant/Alarm {source}")
+        # The watch object exists so the alarm can report without opening `one`.
+        self.assertEqual(request(first.port, "Alarm", "/stats?id=watch"), (200, '{"n":0,"fired":0}'))
+        # Object `one` is led by first; its alarm index entry is written by first.
+        self.assertEqual(request(first.port, "Alarm", "/set-alarm?id=one&ms=5000"), (200, "set"))
+        first_id = self.node_id(root, first)
+        self.assertTrue(self.wait_for_alarm_files(root, first_id))
+        self.assertEqual(first.admin_call("remove tenant/Alarm"), "removed")
+        fired = self.alarm_count(second, "watch", timeout=15)
+        self.assertGreaterEqual(fired, 1, "the alarm did not fire on the remaining holder")
+
+    def test_dead_nodes_alarms_go_only_to_holders(self):
+        root, nodes = self.cluster(3, divisor=8)
+        first, holder, bystander = nodes
+        source = self.write_source(root, "alarm.js", self.alarm_source("A"))
+        self.add(first, f"do Alarm mm-alarm tenant/Alarm {source}")
+        self.add(holder, f"do Alarm mm-alarm tenant/Alarm {source}")
+        self.assertEqual(request(first.port, "Alarm", "/stats?id=watch"), (200, '{"n":0,"fired":0}'))
+        objects = [f"obj{i}" for i in range(8)]
+        for obj in objects:
+            self.assertEqual(
+                request(first.port, "Alarm", f"/set-alarm?id={obj}&ms=5000"), (200, "set")
+            )
+        first_id = self.node_id(root, first)
+        holder_id = self.node_id(root, holder)
+        bystander_id = self.node_id(root, bystander)
+        self.assertTrue(self.wait_for_alarm_files(root, first_id))
+        first.kill_process()
+        fired = self.alarm_count(holder, "watch", timeout=20)
+        self.assertEqual(fired, len(objects), "not every alarm fired on a holder")
+        self.assertEqual(self.alarm_files(root, bystander_id), [])
+        time.sleep(0.5)
+        self.assertEqual(self.alarm_files(root, bystander_id), [])
+
+    def test_token_survives_removal_of_its_member(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source = self.write_source(
+            root,
+            "token.js",
+            """
+import { DurableObject } from 'cloudflare:workers';
+export class Store extends DurableObject {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/store") {
+      const stub = this.ctx.exports.Store.getByName("peer");
+      await this.ctx.storage.put("stub", stub);
+      return new Response("stored");
+    }
+    if (path === "/use") {
+      const stub = await this.ctx.storage.get("stub");
+      const response = await stub.fetch("http://do/inc");
+      return new Response(await response.text());
+    }
+    if (path === "/inc") {
+      const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+      await this.ctx.storage.put("n", n);
+      return new Response("peer:" + n);
+    }
+    return new Response("?");
+  }
+}
+export default {
+  fetch(request, env) {
+    return env.COUNTER.get(env.COUNTER.idFromName("one")).fetch(request);
+  }
+};
+""",
+        )
+        for node in (first, second):
+            self.add(
+                node,
+                f"do Store mm-token tenant/Token {source} allow_irrevocable_stub_storage",
+            )
+        self.assertEqual(request(first.port, "Token", "/store"), (200, "stored"))
+        self.assertEqual(first.admin_call("remove tenant/Token"), "removed")
+        deadline = time.time() + 8
+        while True:
+            status, text = request(second.port, "Token", "/use")
+            if status == 200 or time.time() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual((status, text), (200, "peer:1"))
+        self.assertEqual(request(second.port, "Token", "/use"), (200, "peer:2"))
+
+    def test_draining_node_successor_is_a_holder(self):
+        root, nodes = self.cluster(3)
+        first, holder, bystander = nodes
+        source_a = self.write_source(root, "succ-a.js", self.alarm_source("A"))
+        source_b = self.write_source(root, "succ-b.js", self.alarm_source("B"))
+        self.add(first, f"do Alarm mm-succ tenant/Succ {source_a}")
+        self.add(holder, f"do Alarm mm-succ tenant/Succ {source_b}")
+        self.assertEqual(request(first.port, "Succ", "/inc?id=x"), (200, "A:1"))
+        result = {}
+
+        def delayed():
+            result["answer"] = request(
+                first.port, "Succ", "/inc?id=x&delay=700", timeout=15
+            )
+
+        thread = threading.Thread(target=delayed)
+        thread.start()
+        time.sleep(0.15)
+        first.process.send_signal(signal.SIGTERM)
+        thread.join(timeout=15)
+        # The draining node chose the holder, never the bystander.
+        self.assertEqual(result.get("answer"), (200, "B:2"))
+        self.assertEqual(request(holder.port, "Succ", "/inc?id=x"), (200, "B:3"))
+
+    def test_move_actors_moves_half_to_target_and_sticks(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+
+        def mover_source(label):
+            return f"""
+import {{ DurableObject }} from 'cloudflare:workers';
+export class Mover extends DurableObject {{
+  async fetch(request) {{
+    const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+    await this.ctx.storage.put("n", n);
+    return new Response("{label}:" + n);
+  }}
+}}
+export default {{
+  fetch(request, env) {{
+    const url = new URL(request.url);
+    const id = url.searchParams.get("id") || "one";
+    return env.COUNTER.get(env.COUNTER.idFromName(id)).fetch(request);
+  }}
+}};
+"""
+
+        source_a = self.write_source(root, "mover-a.js", mover_source("A"))
+        source_b = self.write_source(root, "mover-b.js", mover_source("B"))
+        objects = [f"obj{i}" for i in range(8)]
+        hot = objects[:4]
+        self.add(first, f"do Mover mm-move tenant/Mover {source_a}")
+        self.add(second, f"do Mover mm-move tenant/Mover {source_b}")
+        # All objects start led by first.
+        for obj in objects:
+            self.assertEqual(request(first.port, "Mover", f"/?id={obj}"), (200, "A:1"))
+        # Make the first half hotter (count 3 rather than 1).
+        for obj in hot:
+            for expected in (2, 3):
+                self.assertEqual(
+                    request(first.port, "Mover", f"/?id={obj}"), (200, f"A:{expected}")
+                )
+        moved = first.admin_call(f"move tenant/Mover 0.5 {second.address}")
+        self.assertEqual(moved, "moved 4")
+        # All objects keep their data; the four hottest were moved.
+        for obj in objects:
+            label = "B" if obj in hot else "A"
+            expected = 4 if obj in hot else 2
+            self.assertEqual(
+                request(second.port, "Mover", f"/?id={obj}"), (200, f"{label}:{expected}")
+            )
+        # The moved objects stay on the target when requested through the old leader,
+        # and the old leader does not re-claim them.
+        for _ in range(3):
+            for obj in hot:
+                status, text = request(first.port, "Mover", f"/?id={obj}")
+                self.assertEqual(status, 200)
+                self.assertTrue(text.startswith("B:"), text)
+        time.sleep(0.8)
+        for obj in hot:
+            label = "B"
+            status, text = request(first.port, "Mover", f"/?id={obj}")
+            self.assertEqual(status, 200)
+            self.assertTrue(text.startswith("B:"), text)
+        for obj in objects[4:]:
+            status, text = request(first.port, "Mover", f"/?id={obj}")
+            self.assertEqual(status, 200)
+            self.assertTrue(text.startswith("A:"), text)
 
 if __name__ == "__main__":
     unittest.main()

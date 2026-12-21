@@ -16,11 +16,13 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use futures::StreamExt;
 use futures::stream;
 
 use crate::Bucket;
+use crate::Guard;
 use crate::Registry;
 use crate::Result;
 use crate::log::ascending;
@@ -155,16 +157,13 @@ pub struct Index {
     /// How long a leader must outlive that before this node's entry goes:
     /// past its lease, had it died before indexing the alarm itself.
     grace_ms: u64,
-    /// How often a round looks for orphaned alarms, and when it next does.
-    orphans_every_ms: u64,
-    orphans_at: Cell<u64>,
-    /// What the last look found, adopted from as dead nodes are until the
-    /// next: the live node a share is assigned to may be about to lapse.
-    orphans: RefCell<Vec<String>>,
+    /// How often expired adoption claims are cleaned up, and when next.
+    claims_every_ms: u64,
+    claims_at: Cell<u64>,
 }
 
 impl Index {
-    pub fn new(bucket: Bucket, node: &str, grace_ms: u64, orphans_every_ms: u64) -> Self {
+    pub fn new(bucket: Bucket, node: &str, grace_ms: u64, claims_every_ms: u64) -> Self {
         Self {
             alarms: Alarms::new(bucket),
             node: node.to_owned(),
@@ -173,57 +172,33 @@ impl Index {
             seq: Cell::default(),
             elsewhere: RefCell::default(),
             grace_ms,
-            orphans_every_ms,
-            orphans_at: Cell::new(0),
-            orphans: RefCell::default(),
+            claims_every_ms,
+            claims_at: Cell::default(),
         }
     }
 
-    /// One round of the alarms loop: take this node's share of dead nodes'
-    /// alarms as of `registry`'s last listing, handing `adopted` each to
-    /// schedule here, then bring this node's entries in line with its alarms
-    /// (`tidy`). The first round, and one every `orphans_every_ms`, also
-    /// looks for orphans.
+    /// One round of the alarms loop: take this node's share of the alarms
+    /// of nodes that do not hold their namespace (dead ones, or live ones
+    /// that no longer hold it), handing `adopted` each to schedule here,
+    /// among the namespace's live, non-draining holders; then bring this
+    /// node's entries in line with its alarms (`tidy`). Entries of a node
+    /// that still holds their namespace, and entries of a namespace with no
+    /// holder, stay where they are.
     pub async fn round(&self, registry: &Registry, now_ms: u64, adopted: impl FnMut(Adopted)) {
-        let live = registry.listed_nodes(now_ms);
-        // A listing taken while this node's own lease had lapsed names it
-        // dead, and adopting from itself would delete what it relies on.
-        let mut dead = registry.dead();
-        dead.retain(|d| *d != self.node);
-        if !live.is_empty() && now_ms >= self.orphans_at.get() {
-            self.orphans_at.set(now_ms + self.orphans_every_ms);
-            match self.orphans(registry, &live, &dead).await {
-                Ok(orphans) => drop(self.orphans.replace(orphans)),
-                Err(e) => tracing::warn!("looking for orphaned alarms: {e}"),
+        let sources: Vec<String> = match self.alarms.nodes().await {
+            Ok(nodes) => nodes.into_iter().filter(|n| n != &self.node).collect(),
+            Err(e) => {
+                tracing::warn!("listing the nodes with alarms: {e}");
+                return;
             }
+        };
+        if now_ms >= self.claims_at.get() {
+            self.claims_at
+                .set(now_ms.saturating_add(self.claims_every_ms.max(1)));
+            self.cleanup_claims(now_ms).await;
         }
-        dead.extend(self.orphans.borrow().iter().cloned());
-        // A draining node, though live, takes on no alarms.
-        self.adopt(&registry.serving_nodes(now_ms), &dead, adopted)
-            .await;
+        self.adopt(registry, now_ms, &sources, adopted).await;
         self.tidy().await;
-    }
-
-    /// Nodes with alarms in the bucket but no record, which survivors find
-    /// through no listing of `nodes/`. A node publishes its record before
-    /// it indexes an alarm, and the registry keeps a dead node's record
-    /// while it has alarms; this is the backstop for one gone regardless.
-    async fn orphans(
-        &self,
-        registry: &Registry,
-        live: &[String],
-        dead: &[String],
-    ) -> Result<Vec<String>> {
-        let mut known: Vec<_> = live.iter().chain(dead).cloned().collect();
-        known.push(self.node.clone());
-        let mut orphans = Vec::new();
-        for node in self.unknown(&known).await? {
-            if !registry.recorded(&node).await? {
-                tracing::warn!("adopting the alarms of {node}, which has no record");
-                orphans.push(node);
-            }
-        }
-        Ok(orphans)
     }
 
     fn entry(&self, key: &Key, at_ms: u64) -> Entry {
@@ -394,18 +369,31 @@ impl Index {
         Ok(false)
     }
 
-    /// Every index entry for `namespace` on any node: each object's earliest `(node, entry)`,
-    /// and the later ones it supersedes.
-    async fn namespace_entries(&self, namespace: &str) -> (Earliest, Vec<(String, Entry)>) {
+    /// Takes over the alarm index entries of `namespace` that no live holder keeps, so that the
+    /// namespace's holders schedule them: entries under this node are kept, entries from other
+    /// nodes that still hold the namespace stay with them, and the rest go to the holder that
+    /// deterministic assignment picks for each object (this node if it is picked). Hands
+    /// `adopted` each object's earliest entry to schedule here.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "collects entries, reconciles this node's own, and moves the rest"
+    )]
+    pub async fn adopt_namespace(
+        &self,
+        namespace: &str,
+        registry: &Registry,
+        now_ms: u64,
+        mut adopted: impl FnMut(Adopted),
+    ) {
         let nodes = match self.alarms.nodes().await {
             Ok(nodes) => nodes,
             Err(e) => {
                 tracing::warn!("listing the nodes with alarms: {e}");
-                return (BTreeMap::new(), Vec::new());
+                return;
             }
         };
-        let mut earliest = Earliest::new();
-        let mut superseded = Vec::new();
+        let mut earliest: Earliest = BTreeMap::new();
+        let mut superseded: Vec<(String, String, Entry)> = Vec::new();
         for node in nodes {
             let entries = match self.alarms.list(&node).await {
                 Ok(entries) => entries,
@@ -414,31 +402,26 @@ impl Index {
                     continue;
                 }
             };
+            if node != self.node && registry.holds(&node, namespace, now_ms) {
+                continue;
+            }
             for entry in entries.into_iter().filter(|e| e.namespace == namespace) {
                 match earliest.get(&entry.actor) {
                     Some((_, kept)) if kept.at_ms <= entry.at_ms => {
-                        superseded.push((node.clone(), entry));
+                        superseded.push((entry.actor.clone(), node.clone(), entry));
                     }
                     _ => {
                         if let Some((old_node, old)) =
-                            earliest.insert(entry.actor.clone(), (node.clone(), entry))
+                            earliest.insert(entry.actor.clone(), (node.clone(), entry.clone()))
                         {
-                            superseded.push((old_node, old));
+                            superseded.push((entry.actor.clone(), old_node, old));
                         }
                     }
                 }
             }
         }
-        (earliest, superseded)
-    }
-
-    /// Takes over every index entry for `namespace` from any node, so that whoever serves the
-    /// namespace schedules its alarms: entries under this node are kept, ones under others move
-    /// here and are deleted, and later entries for the same object go. Hands `adopted` each
-    /// object's earliest entry to schedule here. An entry that fails to move stays where it is.
-    pub async fn adopt_namespace(&self, namespace: &str, mut adopted: impl FnMut(Adopted)) {
-        let (earliest, superseded) = self.namespace_entries(namespace).await;
         let mut moved = Vec::new();
+        let mut handled = BTreeSet::new();
         for (actor, (node, entry)) in &earliest {
             let name = match self.alarms.name(node, entry).await {
                 Ok(name) => name,
@@ -449,6 +432,7 @@ impl Index {
             };
             let key = (entry.namespace.clone(), entry.actor.clone());
             if node == &self.node {
+                handled.insert(actor.clone());
                 let mut armed = self.armed.borrow_mut();
                 let a = armed.entry(key).or_default();
                 match &a.indexed {
@@ -466,22 +450,19 @@ impl Index {
                 }
                 a.aim(name.as_deref(), entry.at_ms);
             } else {
-                let indexed = self
-                    .armed
-                    .borrow()
-                    .get(&key)
-                    .and_then(|a| a.indexed.as_ref().map(|i| i.at_ms));
-                if indexed.is_none_or(|i| entry.at_ms < i) {
-                    if let Err(e) = self.put(key.clone(), entry.at_ms, name.as_deref()).await {
+                let holders = registry.holders(namespace, now_ms);
+                if assignee(&holders, entry) != Some(self.node.as_str()) {
+                    continue;
+                }
+                match self.adopt_one(node, entry.clone(), now_ms).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(e) => {
                         tracing::warn!("indexing {namespace}'s alarm here: {e}");
                         continue;
                     }
-                    let mut armed = self.armed.borrow_mut();
-                    armed
-                        .entry(key)
-                        .or_default()
-                        .aim(name.as_deref(), entry.at_ms);
                 }
+                handled.insert(actor.clone());
                 moved.push((node.clone(), entry.clone()));
             }
             adopted(Adopted {
@@ -491,7 +472,12 @@ impl Index {
                 at_ms: entry.at_ms,
             });
         }
-        moved.extend(superseded);
+        moved.extend(
+            superseded
+                .into_iter()
+                .filter(|(actor, _, _)| handled.contains(actor))
+                .map(|(_, node, entry)| (node, entry)),
+        );
         for (node, entry) in moved {
             let kept = node == self.node
                 && self
@@ -520,21 +506,34 @@ impl Index {
     }
 
     /// The nodes with entries other than `known`.
+    #[cfg(test)]
     pub async fn unknown(&self, known: &[String]) -> Result<Vec<String>> {
         let mut nodes = self.alarms.nodes().await?;
         nodes.retain(|n| !known.contains(n));
         Ok(nodes)
     }
 
-    /// Take over this node's share of `dead` nodes' alarms among the `live`
-    /// ones: each is indexed here before it goes there, so it is never in
-    /// neither. Hands `adopted` every one to schedule here as it goes,
-    /// whatever this node knows of the object: its index says what it
-    /// wakes, not that its scheduler still holds it, since a wake that
-    /// finds no alarm consumes the one but not the other. An entry that
-    /// fails stays where it is, for the next round.
-    pub async fn adopt(&self, live: &[String], dead: &[String], mut adopted: impl FnMut(Adopted)) {
-        for node in dead {
+    /// Take over this node's share of `sources`' alarms among each
+    /// namespace's live, non-draining holders: each entry of a source that
+    /// still holds its namespace is left with it, and of the rest only the
+    /// holder deterministic assignment picks adopts it. Each is indexed
+    /// here before it goes from the source, so it is never in neither.
+    /// Hands `adopted` every one to schedule here as it goes, whatever this
+    /// node knows of the object: its index says what it wakes, not that its
+    /// scheduler still holds it, since a wake that finds no alarm consumes
+    /// the one but not the other. An entry that fails stays where it is,
+    /// for the next round; one whose namespace has no holder stays too.
+    pub async fn adopt(
+        &self,
+        registry: &Registry,
+        now_ms: u64,
+        sources: &[String],
+        mut adopted: impl FnMut(Adopted),
+    ) {
+        for node in sources {
+            if node == &self.node {
+                continue;
+            }
             let entries = match self.alarms.list(node).await {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -542,25 +541,130 @@ impl Index {
                     continue;
                 }
             };
-            let mine = entries
+            let mine: Vec<_> = entries
                 .into_iter()
-                .filter(|e| assignee(live, e) == Some(self.node.as_str()));
+                .filter(|entry| {
+                    if registry.holds(node, &entry.namespace, now_ms) {
+                        return false;
+                    }
+                    let holders = registry.holders(&entry.namespace, now_ms);
+                    assignee(&holders, entry) == Some(self.node.as_str())
+                })
+                .collect();
             let mut results = stream::iter(mine)
-                .map(|e| self.adopt_one(node, e))
+                .map(|e| self.adopt_one(node, e, now_ms))
                 .buffer_unordered(CONCURRENCY);
             while let Some(result) = results.next().await {
                 match result {
-                    Ok(a) => adopted(a),
+                    Ok(Some(a)) => adopted(a),
+                    Ok(None) => {}
                     Err(e) => tracing::warn!("adopting {node}'s alarm: {e}"),
                 }
             }
         }
     }
 
+    fn claim_key(node: &str, entry: &Entry) -> String {
+        let key = entry.key(node);
+        let rest = key.strip_prefix("alarms/").unwrap_or(&key);
+        format!("alarm-claims/{rest}")
+    }
+
+    fn claim_body(&self, now_ms: u64) -> Vec<u8> {
+        let expires = now_ms.saturating_add(self.grace_ms.max(1));
+        format!("{} {expires}", self.node).into_bytes()
+    }
+
+    /// Claims the right to adopt `node`'s `entry` at `now_ms`: one node wins
+    /// the conditional write of the claim, and the others skip the entry
+    /// until the claim expires, so concurrent adopters never move it twice.
+    async fn claim(&self, node: &str, entry: &Entry, now_ms: u64) -> Result<bool> {
+        let key = Self::claim_key(node, entry);
+        let body = self.claim_body(now_ms);
+        for _ in 0..2 {
+            match self.alarms.bucket.get(&key).await? {
+                None => {
+                    if self
+                        .alarms
+                        .bucket
+                        .put_if(&key, body.clone(), Guard::Absent)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(true);
+                    }
+                }
+                Some((current, version)) => {
+                    let expires = String::from_utf8_lossy(&current)
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if expires > now_ms {
+                        return Ok(false);
+                    }
+                    if self
+                        .alarms
+                        .bucket
+                        .put_if(&key, body.clone(), Guard::Match(version))
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Deletes expired adoption claims.
+    async fn cleanup_claims(&self, now_ms: u64) {
+        let listed = match self.alarms.bucket.list("alarm-claims/").await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::warn!("listing alarm adoption claims: {e}");
+                return;
+            }
+        };
+        for item in listed {
+            let key = item.key;
+            let Ok(Some((body, _))) = self.alarms.bucket.get(&key).await else {
+                continue;
+            };
+            let expires = String::from_utf8_lossy(&body)
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if expires <= now_ms
+                && let Err(e) = self.alarms.bucket.delete(&key).await
+            {
+                tracing::warn!("deleting an expiry of an alarm claim: {e}");
+            }
+        }
+    }
+
+    async fn release_claim(&self, node: &str, entry: &Entry) {
+        let key = Self::claim_key(node, entry);
+        if let Err(e) = self.alarms.bucket.delete(&key).await {
+            tracing::warn!("releasing an alarm adoption claim: {e}");
+        }
+    }
+
     /// Index `entry` here, then delete it from `node`. `armed` changes only
     /// once the entry is indexed, so a failure leaves it to adopt again.
-    async fn adopt_one(&self, node: &str, entry: Entry) -> Result<Adopted> {
-        let name = self.alarms.name(node, &entry).await?;
+    async fn adopt_one(&self, node: &str, entry: Entry, now_ms: u64) -> Result<Option<Adopted>> {
+        if !self.claim(node, &entry, now_ms).await? {
+            return Ok(None);
+        }
+        let name = match self.alarms.name(node, &entry).await {
+            Ok(name) => name,
+            Err(e) => {
+                self.release_claim(node, &entry).await;
+                return Err(e);
+            }
+        };
         let key = (entry.namespace.clone(), entry.actor.clone());
         let indexed = {
             let armed = self.armed.borrow();
@@ -568,8 +672,11 @@ impl Index {
                 .get(&key)
                 .and_then(|a| a.indexed.as_ref().map(|i| i.at_ms))
         };
-        if indexed.is_none_or(|i| entry.at_ms < i) {
-            self.put(key.clone(), entry.at_ms, name.as_deref()).await?;
+        if indexed.is_none_or(|i| entry.at_ms < i)
+            && let Err(e) = self.put(key.clone(), entry.at_ms, name.as_deref()).await
+        {
+            self.release_claim(node, &entry).await;
+            return Err(e);
         }
         // Only ever earlier, as the scheduler takes it, so that `tidy` never
         // moves the entry past the alarm; read after the put, which an arm
@@ -584,13 +691,14 @@ impl Index {
         }
         if let Err(e) = self.alarms.delete(node, &entry).await {
             tracing::warn!("deleting {node}'s adopted alarm: {e}");
+            self.release_claim(node, &entry).await;
         }
-        Ok(Adopted {
+        Ok(Some(Adopted {
             namespace: entry.namespace,
             actor: entry.actor,
             name,
             at_ms: entry.at_ms,
-        })
+        }))
     }
 }
 

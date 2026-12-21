@@ -73,7 +73,7 @@
 //   - facet clones, nested deletions and deleteAll() across a takeover:
 //     leader-test.rs, capture-test.rs;
 //   - a dead leader's alarms adopted with its node record gone: only the
-//     orphan scan finds them. alarms-test.rs.
+//     bucket's alarm index finds them. alarms-test.rs.
 
 import { execFileSync, spawn } from 'node:child_process';
 import {

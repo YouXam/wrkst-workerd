@@ -5,6 +5,9 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use cluster_logic::lease::Timing;
@@ -29,6 +32,10 @@ pub struct NodeRecord {
     /// The process that wrote it.
     #[serde(default)]
     pub instance: u64,
+    /// The namespace hashes (`namespace_hash` of their unique keys) this
+    /// instance holds.
+    #[serde(default)]
+    pub namespaces: Vec<String>,
     /// The instance is stopping: it hands its objects off, and peers
     /// choose it for none.
     #[serde(default)]
@@ -57,6 +64,10 @@ pub enum Unreachable {
 /// A peer whose lease expired is dead, and a peer this instance sees is gone
 /// may have its lease ended early (`expire_unreachable`, `expire_predecessor`);
 /// nothing else is.
+/// The namespace hashes a node holds: shared between the registry the loop
+/// reads and the registry the lease thread writes.
+pub type NamespaceSet = Arc<Mutex<BTreeSet<String>>>;
+
 pub struct Registry {
     bucket: Bucket,
     node: String,
@@ -98,6 +109,8 @@ pub struct Registry {
     /// How long a renewal waits to write again when its guard failed on a
     /// version that is still current.
     contended_pause: Duration,
+    /// The namespace hashes this node holds, advertised in its record.
+    namespaces: NamespaceSet,
 }
 
 fn node_key(node: &str) -> String {
@@ -128,6 +141,7 @@ impl Registry {
             draining: Cell::new(false),
             writes: Cell::new(0),
             contended_pause: Duration::from_millis(Timing::DEFAULT.contended_pause_ms),
+            namespaces: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -145,6 +159,29 @@ impl Registry {
         self.contended_pause
     }
 
+    /// With the namespace set shared with the lease thread.
+    #[must_use]
+    pub fn shared_namespaces(mut self, namespaces: NamespaceSet) -> Self {
+        self.namespaces = namespaces;
+        self
+    }
+
+    /// Adds `namespace` (its hash) to what this node's record advertises.
+    pub fn add_namespace(&self, namespace: &str) {
+        self.namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(namespace.to_owned());
+    }
+
+    /// Drops `namespace` from what this node's record advertises.
+    pub fn remove_namespace(&self, namespace: &str) {
+        self.namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(namespace);
+    }
+
     /// With `Timing::suspect_ms` for a peer whose record is ended early, for a
     /// lease whose times are not the default.
     #[must_use]
@@ -159,6 +196,16 @@ impl Registry {
     pub const fn started_ms(mut self, started_ms: u64) -> Self {
         self.started_ms = Some(started_ms);
         self
+    }
+
+    /// The namespace hashes this node holds, sorted.
+    fn advertised_namespaces(&self) -> Vec<String> {
+        self.namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// The next `NodeRecord::write`.
@@ -206,6 +253,7 @@ impl Registry {
                 address: self.address.clone(),
                 expires_ms,
                 instance: self.instance,
+                namespaces: self.advertised_namespaces(),
                 draining: self.draining.get(),
                 write: self.next_write(),
             })?;
@@ -268,6 +316,7 @@ impl Registry {
                 address: self.address.clone(),
                 expires_ms: 0,
                 instance: self.instance,
+                namespaces: self.advertised_namespaces(),
                 draining: true,
                 write: self.next_write(),
             };
@@ -559,6 +608,42 @@ impl Registry {
             .values()
             .filter(|r| r.expires_ms > now_ms && !r.draining);
         live.map(|r| r.node.clone()).collect()
+    }
+
+    /// The live, non-draining nodes whose record advertises `namespace`
+    /// (its hash), as of the last listing, sorted by node id.
+    pub fn holders(&self, namespace: &str, now_ms: u64) -> Vec<String> {
+        let listed = self.listed.borrow();
+        listed
+            .values()
+            .filter(|record| {
+                record.expires_ms > now_ms
+                    && !record.draining
+                    && record.namespaces.iter().any(|ns| ns == namespace)
+            })
+            .map(|record| record.node.clone())
+            .collect()
+    }
+
+    /// Whether `node` is a live, non-draining holder of `namespace` at
+    /// `now_ms`, as of the last listing.
+    pub fn holds(&self, node: &str, namespace: &str, now_ms: u64) -> bool {
+        self.listed.borrow().get(node).is_some_and(|record| {
+            record.expires_ms > now_ms
+                && !record.draining
+                && record.namespaces.iter().any(|ns| ns == namespace)
+        })
+    }
+
+    /// Whether a live, non-draining node at `address` advertises
+    /// `namespace`, as of the last listing.
+    pub fn address_holds(&self, address: &str, namespace: &str, now_ms: u64) -> bool {
+        self.listed.borrow().values().any(|record| {
+            record.expires_ms > now_ms
+                && !record.draining
+                && record.address == address
+                && record.namespaces.iter().any(|ns| ns == namespace)
+        })
     }
 
     /// Whether `node` has a record, live or not.

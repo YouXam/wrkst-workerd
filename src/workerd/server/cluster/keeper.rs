@@ -51,6 +51,7 @@ use crate::Result;
 use crate::cluster::now_ms;
 use crate::http::Repeat;
 use crate::http::prompt;
+use crate::registry::NamespaceSet;
 
 /// The lease's expiry, as its keeper last renewed it: what the loop thread
 /// reads. Clones share it.
@@ -251,6 +252,17 @@ impl Keeper {
         }
     }
 
+    /// Renews this instance's record now, publishing what it currently holds.
+    pub async fn publish(&self) {
+        let renew = timeout(ms(self.held.timing.renew_timeout_ms), self.renew_round());
+        match renew.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(Error::NotHere(_))) if self.registry.left() => {}
+            Ok(Err(e)) => tracing::warn!("cluster: publishing namespace membership failed: {e}"),
+            Err(_) => tracing::warn!("cluster: publishing namespace membership timed out"),
+        }
+    }
+
     /// Expires this instance's membership: it renews its lease no more.
     pub async fn deregister(&self) -> Result<()> {
         self.lease.borrow_mut().left = true;
@@ -272,6 +284,8 @@ enum Command {
     Drain,
     /// `Keeper::announce_draining`.
     Announce(oneshot::Sender<()>),
+    /// `Keeper::publish`.
+    Publish(oneshot::Sender<()>),
     /// `Keeper::deregister`.
     Leave(oneshot::Sender<Result<()>>),
     /// End the thread, cancelling whatever it was doing.
@@ -329,6 +343,7 @@ impl Thread {
         open: impl FnOnce() -> Result<Bucket> + Send + 'static,
         node: String,
         address: String,
+        namespaces: NamespaceSet,
         timing: Timing,
         fence: Fence,
         within: Within,
@@ -348,7 +363,8 @@ impl Thread {
                         open()?
                     };
                     let registry = Registry::new(bucket.clone(), &node, &address, timing.lease_ms)
-                        .contended_pause(ms(timing.contended_pause_ms));
+                        .contended_pause(ms(timing.contended_pause_ms))
+                        .shared_namespaces(namespaces);
                     Ok((runtime, Keeper::new(bucket, Rc::new(registry), timing)))
                 });
                 let (runtime, keeper) = match keeper {
@@ -415,6 +431,16 @@ impl Thread {
     pub async fn announce_draining(&self) {
         if self.ask(Command::Announce).await.is_err() {
             tracing::warn!("cluster: publishing the drain failed: {}", stopped());
+        }
+    }
+
+    /// Renews this instance's record now, publishing its namespace membership.
+    pub async fn publish(&self) {
+        if self.ask(Command::Publish).await.is_err() {
+            tracing::warn!(
+                "cluster: publishing namespace membership failed: {}",
+                stopped()
+            );
         }
     }
 
@@ -543,6 +569,12 @@ async fn serve(
                     let _ = reply.send(());
                 });
             }
+            Command::Publish(reply) => {
+                tokio::task::spawn_local(async move {
+                    keeper.publish().await;
+                    let _ = reply.send(());
+                });
+            }
             Command::Leave(reply) => {
                 tokio::task::spawn_local(async move {
                     let _ = reply.send(keeper.deregister().await);
@@ -605,6 +637,14 @@ impl Lessee {
             Self::Thread(thread) => thread.announce_draining().await,
             #[cfg(test)]
             Self::Here(keeper) => keeper.announce_draining().await,
+        }
+    }
+
+    pub async fn publish(&self) {
+        match self {
+            Self::Thread(thread) => thread.publish().await,
+            #[cfg(test)]
+            Self::Here(keeper) => keeper.publish().await,
         }
     }
 

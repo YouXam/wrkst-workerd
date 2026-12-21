@@ -6,6 +6,7 @@
 // that drive several workerd processes (`dynamic-handoff-test.py`). One connection serves every
 // command: `add <name> <source>`, `do <class> <uniqueKey> <name> <source>`, `remove <name>`,
 // `stats`, `repoint <worker> <binding> <targetService> <address>`,
+// `move <service> <share> <address>`,
 // `svcbind <name> <source> <binding> <targetService> <address> [entrypoint] [propsJson]`,
 // `dobind <name> <source> <binding> <targetService> <class> <address>`, `quit`.
 #include <workerd/server/workerd-admin.capnp.h>
@@ -72,6 +73,30 @@ int main(int argc, char** argv) {
           printf("notRemote\n");
           break;
         case admin::RepointBindingResult::Which::ERROR:
+          printf("error: %s\n", result.getError().cStr());
+          break;
+      }
+    } else if (op == "move") {
+      std::string service, address;
+      double share = 0;
+      words >> service >> share >> address;
+      auto request = client.moveActorsRequest();
+      request.setServiceName(service.c_str());
+      request.setShare(static_cast<float>(share));
+      request.setAddress(address.c_str());
+      auto reply = request.send().wait(io.waitScope);
+      auto result = reply.getResult();
+      switch (result.which()) {
+        case admin::MoveActorsResult::Which::MOVED:
+          printf("moved %u\n", result.getMoved());
+          break;
+        case admin::MoveActorsResult::Which::NOT_FOUND:
+          printf("notFound\n");
+          break;
+        case admin::MoveActorsResult::Which::UNAVAILABLE:
+          printf("unavailable\n");
+          break;
+        case admin::MoveActorsResult::Which::ERROR:
           printf("error: %s\n", result.getError().cStr());
           break;
       }

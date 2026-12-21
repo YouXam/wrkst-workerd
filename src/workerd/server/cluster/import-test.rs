@@ -243,6 +243,7 @@ fn a_live_instance_refuses_an_import() {
         address: "127.0.0.1:1".into(),
         expires_ms: 2000,
         instance: 1,
+        namespaces: Vec::new(),
         draining: false,
         write: 0,
     };

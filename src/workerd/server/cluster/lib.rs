@@ -23,6 +23,9 @@
 //!   write from the old leader lands where nothing reads it.
 //! - `alarms/<node>/<time>/<namespace>/<actor>/<seq>`: an alarm `node`
 //!   wakes `actor` for no later than `time` (`alarms.rs`).
+//! - `alarm-claims/<node>/<time>/<namespace>/<actor>/<seq>`: a short-lived
+//!   conditional claim by the one holder adopting that alarm entry, so
+//!   concurrent adopters move it once.
 //! - `deploy/catalog.json`: the current version of every named deployment,
 //!   which each node serves beside its own config; replaced only by a
 //!   conditional write, so a deploy publishes atomically (`deploy.rs`).

@@ -26,6 +26,7 @@ fn a_renewal_whose_answer_was_lost_is_not_a_fence() {
             address: "a:1".into(),
             expires_ms: 11_000,
             instance: a.instance,
+            namespaces: Vec::new(),
             draining: false,
             write: 0,
         };
@@ -146,6 +147,7 @@ fn two_late_renewals_of_ours_are_not_a_fence() {
                 address: "a:1".into(),
                 expires_ms,
                 instance: a.instance,
+                namespaces: Vec::new(),
                 draining: false,
                 write: 0,
             };
@@ -191,6 +193,7 @@ fn a_deregistration_outlasts_a_renewal_of_ours_that_landed_first() {
             address: "a:1".into(),
             expires_ms: 11_000,
             instance: a.instance,
+            namespaces: Vec::new(),
             draining: false,
             write: 0,
         };
@@ -778,5 +781,42 @@ fn the_previous_process_at_this_address_has_its_lease_ended() {
         // Never a registry that has not said when it started.
         let unknown = Registry::new(bucket.clone(), "unknown", "a:1", 10_000);
         assert!(!unknown.expire_predecessor("old", 10_100).await.unwrap());
+    });
+}
+
+#[test]
+fn holders_are_live_serving_nodes_advertising_the_namespace() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000);
+        let b = Registry::new(bucket.clone(), "b", "b:1", 10_000);
+        let c = Registry::new(bucket.clone(), "c", "c:1", 10_000);
+        let d = Registry::new(bucket.clone(), "d", "d:1", 10_000);
+        a.add_namespace("ns");
+        b.add_namespace("ns");
+        d.add_namespace("ns");
+        for registry in [&a, &b, &c, &d] {
+            registry.renew(0).await.unwrap();
+        }
+        d.start_draining();
+        d.renew(0).await.unwrap();
+        a.peers(1).await.unwrap();
+        assert_eq!(a.holders("ns", 1), ["a", "b"]);
+        assert!(a.holds("a", "ns", 1));
+        assert!(!a.holds("c", "ns", 1));
+        assert!(!a.holds("d", "ns", 1));
+        assert!(a.address_holds("b:1", "ns", 1));
+        assert!(!a.address_holds("c:1", "ns", 1));
+        // A dead node is no holder either.
+        a.renew(9_000).await.unwrap();
+        a.peers(10_001).await.unwrap();
+        assert_eq!(a.holders("ns", 10_001), ["a"]);
+        a.remove_namespace("ns");
+        a.renew(10_002).await.unwrap();
+        a.peers(10_003).await.unwrap();
+        assert!(a.holders("ns", 10_003).is_empty());
+        let (body, _) = bucket.get(&node_key("a")).await.unwrap().unwrap();
+        let record: NodeRecord = serde_json::from_slice(&body).unwrap();
+        assert!(record.namespaces.is_empty());
     });
 }

@@ -2072,6 +2072,9 @@ impl Server {
             }
         }
         server.report.report_broken();
+        if let Some(node) = server.cluster() {
+            node.publish_namespaces().await;
+        }
         Ok(server)
     }
 
@@ -2648,8 +2651,16 @@ impl ServerHandle {
         {
             return Ok(SubrequestChannel::new(namespace.channel(id, persistent)));
         }
+        // The member that minted the token may no longer hold the namespace:
+        // a removed or draining member, or one that never had it. Go to a
+        // live holder instead, whichever asks; local would have answered above.
+        let actor_key = ffi::actor_id_key(&id);
+        let address = server.cluster().map_or_else(
+            || address.to_owned(),
+            |node| node.actor_target_address(address, unique_key, &actor_key),
+        );
         let target = remote::RemoteNamespaceTarget {
-            address: address.to_owned(),
+            address,
             service: service.to_owned(),
             class_name: class_name.to_owned(),
             unique_key: Some(unique_key.to_owned()),

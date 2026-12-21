@@ -244,6 +244,12 @@ constexpr uint8_t REPOINT_NOT_FOUND = 1;
 constexpr uint8_t REPOINT_NOT_REMOTE = 2;
 constexpr uint8_t REPOINT_ERROR = 3;
 
+// `moveActors`' statuses.
+constexpr uint8_t MOVE_MOVED = 0;
+constexpr uint8_t MOVE_NOT_FOUND = 1;
+constexpr uint8_t MOVE_UNAVAILABLE = 2;
+constexpr uint8_t MOVE_ERROR = 3;
+
 // What a dynamically added Worker may not configure: everything whose setup the process made
 // before the admin channel could reach it.
 class DynamicWorkerPolicy final {
@@ -544,6 +550,30 @@ kj::Promise<void> WorkerdAdminImpl::repointBinding(RepointBindingContext context
       KJ_FAIL_REQUIRE("the server answered an unknown repointBinding status", outcome.status);
   }
   return kj::READY_NOW;
+}
+
+kj::Promise<void> WorkerdAdminImpl::moveActors(MoveActorsContext context) {
+  auto params = context.getParams();
+  auto outcome = co_await move_actors_task_run(move_actors_task_new(*server,
+      kj::StringPtr(params.getServiceName()).as<kj_rs::RustCopyUncheckedUtf8>(), params.getShare(),
+      kj::StringPtr(params.getAddress()).as<kj_rs::RustCopyUncheckedUtf8>()));
+  auto result = context.getResults().initResult();
+  switch (outcome.status) {
+    case MOVE_MOVED:
+      result.setMoved(outcome.moved);
+      break;
+    case MOVE_NOT_FOUND:
+      result.setNotFound();
+      break;
+    case MOVE_UNAVAILABLE:
+      result.setUnavailable();
+      break;
+    case MOVE_ERROR:
+      result.setError(kj::heapString(outcome.message.data(), outcome.message.size()));
+      break;
+    default:
+      KJ_FAIL_REQUIRE("the server answered an unknown moveActors status", outcome.status);
+  }
 }
 
 ScheduledCompletionImpl::ScheduledCompletionImpl(::rust::Box<ScheduledCompletion> completion)

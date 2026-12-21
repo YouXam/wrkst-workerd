@@ -19,12 +19,15 @@ pub use assets_router::mitigations::should_block_image_response;
 
 pub use crate::actor::MovedHook;
 pub use crate::admin::AddWorkerTask;
+pub use crate::admin::MoveActorsTask;
 pub use crate::admin::RemoveWorkerTask;
 pub use crate::admin::ScheduledCompletion;
 pub use crate::admin::ScheduledDispatch;
 pub use crate::admin::ScheduledDispatchTask;
 pub use crate::admin::add_worker_task_new;
 pub use crate::admin::add_worker_task_run;
+pub use crate::admin::move_actors_task_new;
+pub use crate::admin::move_actors_task_run;
 pub use crate::admin::remove_worker_task_new;
 pub use crate::admin::remove_worker_task_run;
 pub use crate::admin::scheduled_completion_clone;
@@ -123,6 +126,15 @@ pub mod ffi {
     /// `status` is 0 ok, 1 notFound, 2 notRemote, 3 error; `message` is for error.
     struct RepointBindingOutcome {
         status: u8,
+        message: String,
+    }
+
+    /// The admin channel's `moveActors` answer (`MoveActorsResult`'s union, flattened): `status`
+    /// is 0 moved, 1 notFound, 2 unavailable, 3 error; `moved` is for status 0, `message` for
+    /// error.
+    struct MoveActorsOutcome {
+        status: u8,
+        moved: u32,
         message: String,
     }
 
@@ -1231,6 +1243,16 @@ pub mod ffi {
             target_service: &str,
             address: &str,
         ) -> RepointBindingOutcome;
+        /// The admin channel's `moveActors`, in two calls like `addWorker`: the first takes the
+        /// request, the second runs it.
+        type MoveActorsTask;
+        fn move_actors_task_new(
+            handle: &ServerHandle,
+            service_name: String,
+            share: f32,
+            address: String,
+        ) -> Result<Box<MoveActorsTask>>;
+        async fn move_actors_task_run(task: Box<MoveActorsTask>) -> Result<MoveActorsOutcome>;
 
         /// The admin channel's `dispatchScheduled`, in two calls like `addWorker`: the first
         /// takes the request, the second runs it (and answers as soon as the event runs).

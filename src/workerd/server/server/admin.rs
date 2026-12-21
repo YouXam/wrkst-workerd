@@ -28,6 +28,7 @@ use crate::actor;
 use crate::bindings::ActorConfig;
 use crate::bridge::ffi;
 use crate::bridge::ffi::AddWorkerOutcome;
+use crate::bridge::ffi::MoveActorsOutcome;
 use crate::bridge::ffi::RemoveWorkerOutcome;
 use crate::bridge::ffi::RepointBindingOutcome;
 use crate::channels::ServerHandle;
@@ -362,6 +363,13 @@ impl Server {
             .insert_dynamic(service_name.clone(), Service::Worker(Rc::clone(&worker)));
         let unlink = |message: &str| {
             self.graph().remove_dynamic(&service_name);
+            if let Some(node) = self.cluster() {
+                for (_, namespace) in worker.namespaces() {
+                    if let Some(unique_key) = namespace.unique_key() {
+                        node.forget_namespace(unique_key);
+                    }
+                }
+            }
             worker.unlink();
             Ok(AddWorkerOutcome::error(message))
         };
@@ -380,6 +388,9 @@ impl Server {
         }
 
         self.register_namespaces(&worker);
+        if let Some(node) = self.cluster() {
+            node.publish_namespaces().await;
+        }
         self.adopt_worker_alarms(&worker).await;
         self.admin().record_added(service_name, digest);
         Ok(AddWorkerOutcome::added())
@@ -433,6 +444,116 @@ impl Server {
         }
     }
 
+    /// The admin channel's `moveActors`: hands about `share` of the Durable Objects this
+    /// instance leads for `service_name`'s clustered namespaces to the live holder of those
+    /// namespaces advertising `address`, hottest first by recent request heat, and answers how
+    /// many moved. Each object is handed off like a removal's: WebSockets close with 1001, work
+    /// in flight finishes within the stop timeout, and the leader record then names the target
+    /// at the next epoch, which opens the object from the bucket on its next request.
+    pub(crate) async fn move_actors(
+        self: &Rc<Self>,
+        service_name: String,
+        share: f32,
+        address: String,
+    ) -> MoveActorsOutcome {
+        let Some(turn) = self.admin().reserve() else {
+            return MoveActorsOutcome::error("moveActors queue is full.");
+        };
+        let _turn = turn.wait().await;
+        if service_name.is_empty() || address.is_empty() {
+            return MoveActorsOutcome::error("serviceName and address must not be empty.");
+        }
+        if !share.is_finite() || !(0.0..=1.0).contains(&share) {
+            return MoveActorsOutcome::error("share must be a number between 0 and 1.");
+        }
+        let Some(service) = self.graph().get(&service_name) else {
+            return MoveActorsOutcome::not_found();
+        };
+        let Some(worker) = service.as_worker() else {
+            return MoveActorsOutcome::error(format!(
+                "Service \"{service_name}\" is not a Worker."
+            ));
+        };
+        let Some(node) = self.cluster() else {
+            return MoveActorsOutcome::unavailable();
+        };
+        let cluster = &node.cluster;
+        let now = ::cluster::now_ms();
+        if cluster.peers(now).await.is_err() {
+            return MoveActorsOutcome::unavailable();
+        }
+        let namespaces: Vec<(Rc<actor::ActorNamespace>, String)> = worker
+            .namespaces()
+            .into_iter()
+            .filter_map(|(_, namespace)| {
+                let unique_key = namespace.unique_key()?.to_owned();
+                namespace
+                    .cluster()
+                    .is_some()
+                    .then_some((namespace, unique_key))
+            })
+            .collect();
+        if namespaces.is_empty() {
+            return MoveActorsOutcome::moved(0);
+        }
+        let Some(target) = node.node_for_address(&address).await else {
+            return MoveActorsOutcome::unavailable();
+        };
+        if target == cluster.node() {
+            return MoveActorsOutcome::error("address is this instance's own.");
+        }
+        for (_, unique_key) in &namespaces {
+            let hash = ::cluster::namespace_hash(unique_key);
+            if !cluster.is_holder(&target, &hash, now) {
+                return MoveActorsOutcome::unavailable();
+            }
+        }
+        let mut candidates: Vec<(Rc<actor::ActorNamespace>, String, String, f64)> = Vec::new();
+        for (namespace, unique_key) in &namespaces {
+            for (key, heat) in namespace.led_roots() {
+                candidates.push((Rc::clone(namespace), unique_key.clone(), key, heat.at(now)));
+            }
+        }
+        let total = candidates.len();
+        if total == 0 || share == 0.0 {
+            return MoveActorsOutcome::moved(0);
+        }
+        candidates.sort_by(|a, b| {
+            b.3.total_cmp(&a.3)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let count = share_count(total, share);
+        let mut groups: Vec<(Rc<actor::ActorNamespace>, Vec<String>)> = Vec::new();
+        for (namespace, _, key, _) in candidates.into_iter().take(count) {
+            if let Some((_, keys)) = groups.iter_mut().find(|(ns, _)| Rc::ptr_eq(ns, &namespace)) {
+                keys.push(key);
+            } else {
+                groups.push((namespace, vec![key]));
+            }
+        }
+        let deadlines = node.handoff_deadlines();
+        let slots = Rc::new(tokio::sync::Semaphore::new(actor::HANDOFFS_AT_ONCE));
+        let moved = Rc::new(Cell::new(0u32));
+        let mut handoffs: Vec<futures::future::LocalBoxFuture<'static, ()>> = Vec::new();
+        for (namespace, keys) in groups {
+            for handoff in namespace.hand_off_to(&keys, &target, deadlines.in_flight, &slots) {
+                let moved = Rc::clone(&moved);
+                handoffs.push(
+                    async move {
+                        if handoff.await {
+                            moved.set(moved.get() + 1);
+                        }
+                    }
+                    .boxed_local(),
+                );
+            }
+        }
+        let all = futures::future::join_all(handoffs);
+        let _ = tokio::time::timeout_at(deadlines.handoff, all).await;
+        MoveActorsOutcome::moved(moved.get())
+    }
+
     /// Whoever serves a namespace now schedules its alarms: entries in the index left by an
     /// earlier holder (a removed Worker, on this instance or another) move here and arm the
     /// namespace's storage.
@@ -446,6 +567,40 @@ impl Server {
             {
                 node.adopt_alarms(unique_key, &namespace).await;
             }
+        }
+    }
+}
+
+impl MoveActorsOutcome {
+    fn moved(count: u32) -> Self {
+        Self {
+            status: 0,
+            moved: count,
+            message: String::new(),
+        }
+    }
+
+    fn not_found() -> Self {
+        Self {
+            status: 1,
+            moved: 0,
+            message: String::new(),
+        }
+    }
+
+    fn unavailable() -> Self {
+        Self {
+            status: 2,
+            moved: 0,
+            message: String::new(),
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            status: 3,
+            moved: 0,
+            message: message.into(),
         }
     }
 }
@@ -608,6 +763,25 @@ impl Server {
     }
 }
 
+/// How many of `total` objects a move of `share` (0..1) hands off:
+/// rounded, and below 1 leaving at least one object here.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "share is a float fraction validated to 0..1 and total is a count of objects"
+)]
+fn share_count(total: usize, share: f32) -> usize {
+    if total == 0 || share <= 0.0 {
+        return 0;
+    }
+    let wanted = ((total as f64) * f64::from(share)).round() as usize;
+    if share < 1.0 && total > 1 {
+        wanted.min(total - 1)
+    } else {
+        wanted.min(total)
+    }
+}
+
 /// The disk service the Worker config names for its Durable Objects' storage, if any.
 fn durable_object_disk(conf: worker::Reader<'_>) -> Option<String> {
     match conf.get_durable_object_storage().which() {
@@ -711,6 +885,44 @@ pub async fn remove_worker_task_run(task: Box<RemoveWorkerTask>) -> Result<Remov
         .upgrade()
         .ok_or_else(|| kj::disconnected!("the server is shutting down"))?;
     server.remove_worker(service_name).await
+}
+
+/// One `moveActors` request, taken by the C++ handler and run by [`move_actors_task_run`].
+pub struct MoveActorsTask {
+    server: Weak<Server>,
+    service_name: String,
+    share: f32,
+    address: String,
+}
+
+/// The admin channel's `moveActors` (`WorkerdAdmin.moveActors`): takes the request, to be run
+/// by [`move_actors_task_run`].
+pub fn move_actors_task_new(
+    handle: &ServerHandle,
+    service_name: String,
+    share: f32,
+    address: String,
+) -> Result<Box<MoveActorsTask>> {
+    Ok(Box::new(MoveActorsTask {
+        server: Rc::downgrade(&handle.server()?),
+        service_name,
+        share,
+        address,
+    }))
+}
+
+/// The `moveActors` request `move_actors_task_new` took, run: see [`Server::move_actors`].
+pub async fn move_actors_task_run(task: Box<MoveActorsTask>) -> Result<MoveActorsOutcome> {
+    let MoveActorsTask {
+        server,
+        service_name,
+        share,
+        address,
+    } = *task;
+    let server = server
+        .upgrade()
+        .ok_or_else(|| kj::disconnected!("the server is shutting down"))?;
+    Ok(server.move_actors(service_name, share, address).await)
 }
 
 /// One `dispatchScheduled` request's execution, shared by the event's runner and by whoever waits

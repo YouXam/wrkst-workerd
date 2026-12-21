@@ -44,7 +44,7 @@ impl PartialEq<EpochOf> for Claim {
     }
 }
 
-fn node(store: &Bucket, name: &str) -> (Rc<Registry>, Leadership) {
+fn node_holding(store: &Bucket, name: &str, holding: bool) -> (Rc<Registry>, Leadership) {
     let bucket = store.at("cluster");
     let registry = Rc::new(Registry::new(
         bucket.clone(),
@@ -52,7 +52,14 @@ fn node(store: &Bucket, name: &str) -> (Rc<Registry>, Leadership) {
         &format!("{name}:1"),
         TTL,
     ));
+    if holding {
+        registry.add_namespace(&crate::namespace_hash("ns"));
+    }
     (registry.clone(), Leadership::new(bucket, registry))
+}
+
+fn node(store: &Bucket, name: &str) -> (Rc<Registry>, Leadership) {
+    node_holding(store, name, true)
 }
 
 /// `lead` claims and opens a new object `x` at epoch 1: a new object's
@@ -789,6 +796,69 @@ fn a_draining_node_routes_past_draining_and_refusing_peers() {
 }
 
 #[test]
+fn a_draining_node_picks_successors_only_among_holders() {
+    block_on(async {
+        let store = Bucket::memory("");
+        let (a, a_lead) = node(&store, "a");
+        let (b, _) = node(&store, "b");
+        let (c, _) = node_holding(&store, "c", false);
+        let (d, _) = node(&store, "d");
+        for registry in [&a, &b, &c, &d] {
+            registry.renew(0).await.unwrap();
+        }
+        a.peers(1).await.unwrap();
+        a_lead.may_claim.set(false);
+        let mut seen = [false; 2];
+        for i in 0..32 {
+            let claim = a_lead
+                .acquire_or_route("ns", &format!("x{i}"), 2)
+                .await
+                .unwrap();
+            let Claim::Route { node, .. } = claim else {
+                panic!("expected a route, got {claim:?}");
+            };
+            assert!(node != "c", "a non-holder was chosen for x{i}");
+            assert!(node != "a", "the draining node was chosen for x{i}");
+            seen[usize::from(node == "d")] = true;
+        }
+        assert_eq!(seen, [true, true]);
+        // With no holder left to take them, the draining node chooses nobody,
+        // not even the live non-holder.
+        b.deregister().await.unwrap();
+        d.deregister().await.unwrap();
+        a.peers(2).await.unwrap();
+        let claim = a_lead.acquire_or_route("ns", "y", 3).await;
+        assert!(matches!(claim, Err(Error::NotHere(_))), "{claim:?}");
+    });
+}
+
+#[test]
+fn transfer_names_the_target_and_the_target_recovers_the_epoch() {
+    block_on(async {
+        let store = Bucket::memory("");
+        let (a, a_lead) = node(&store, "a");
+        let (b, b_lead) = node(&store, "b");
+        a.renew(0).await.unwrap();
+        b.renew(0).await.unwrap();
+        open_x(&a_lead).await;
+        assert!(!a_lead.transfer("ns", "x", 2, "b").await.unwrap());
+        assert!(a_lead.transfer("ns", "x", 1, "b").await.unwrap());
+        assert_eq!(record_of(&store, "x").await, record("b", 2, 1));
+        // The old leader routes to the target rather than claiming again.
+        assert_eq!(
+            a_lead.acquire_or_route("ns", "x", 2).await.unwrap(),
+            route_to("b")
+        );
+        // The target claims epoch 2, recovering epoch 1.
+        let Claim::Led(next) = b_lead.acquire_or_route("ns", "x", 2).await.unwrap() else {
+            panic!("b should lead x")
+        };
+        assert_eq!((next.epoch, next.recover), (2, Some(1)));
+        assert!(b_lead.open("ns", "x", 2).await.unwrap());
+    });
+}
+
+#[test]
 fn a_draining_node_sends_what_it_cannot_release_to_a_peer() {
     block_on(async {
         let store = Bucket::memory("");
@@ -1082,6 +1152,7 @@ fn hasty_node(store: &Bucket, name: &str) -> (Rc<Registry>, Leadership) {
     let bucket = store.at("cluster");
     let registry = Registry::new(bucket.clone(), name, &format!("{name}:1"), TTL)
         .contended_pause(Duration::from_millis(1));
+    registry.add_namespace(&crate::namespace_hash("ns"));
     let registry = Rc::new(registry);
     (registry.clone(), Leadership::new(bucket, registry))
 }

@@ -192,7 +192,9 @@ impl Leadership {
                 routes.remove(&key);
             }
         }
-        let claim = self.claim(key.clone(), refused.as_deref(), now_ms).await;
+        let claim = self
+            .claim(namespace, key.clone(), refused.as_deref(), now_ms)
+            .await;
         // Led here: a route cached before the claim must not outlive it if
         // its previous node is listed live again.
         if let Ok(Claim::Led(_)) = &claim {
@@ -204,7 +206,13 @@ impl Leadership {
         claim
     }
 
-    async fn claim(&self, key: String, refused: Option<&str>, now_ms: u64) -> Result<Claim> {
+    async fn claim(
+        &self,
+        namespace: &str,
+        key: String,
+        refused: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Claim> {
         let me = self.registry.node();
         // A route whose node a stale listing no longer shows: its own record
         // decides, not the object's. With the bucket out of reach, the route
@@ -280,7 +288,7 @@ impl Leadership {
             // No live instance leads it, and a draining one claims nothing:
             // a peer does.
             if !self.may_claim.get() {
-                return self.successor(&key, refused, now_ms).await;
+                return self.successor(namespace, &key, refused, now_ms).await;
             }
             let record = previous.successor(me);
             // A new object opens at its claim, where a loser still routes
@@ -314,17 +322,23 @@ impl Leadership {
     /// while there is another, and its own record read, which drops it from
     /// the listing if it died. A listing that names no peer is read again,
     /// as it may predate them.
-    async fn successor(&self, key: &str, refused: Option<&str>, now_ms: u64) -> Result<Claim> {
+    async fn successor(
+        &self,
+        namespace: &str,
+        key: &str,
+        refused: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Claim> {
         if let Some(node) = refused {
             self.registry.live_now(node, now_ms).await?;
         }
-        let mut pick = self.pick_successor(key, refused, now_ms);
+        let mut pick = self.pick_successor(namespace, key, refused, now_ms);
         if pick.is_none() {
             self.registry.peers(now_ms).await?;
-            pick = self.pick_successor(key, refused, now_ms);
+            pick = self.pick_successor(namespace, key, refused, now_ms);
         }
         // The only peer left may have refused for what it knew then.
-        let pick = pick.or_else(|| self.pick_successor(key, None, now_ms));
+        let pick = pick.or_else(|| self.pick_successor(namespace, key, None, now_ms));
         let (node, address) = pick.ok_or_else(|| draining(key))?;
         Ok(Claim::Route {
             node,
@@ -335,13 +349,15 @@ impl Leadership {
 
     fn pick_successor(
         &self,
+        namespace: &str,
         key: &str,
         refused: Option<&str>,
         now_ms: u64,
     ) -> Option<(String, String)> {
         let me = self.registry.node();
-        let serving = self.registry.serving_nodes(now_ms);
-        let peers = serving
+        let hash = crate::namespace_hash(namespace);
+        let holders = self.registry.holders(&hash, now_ms);
+        let peers = holders
             .iter()
             .map(String::as_str)
             .filter(|node| *node != me && Some(*node) != refused);
@@ -377,6 +393,35 @@ impl Leadership {
         };
         let written = self
             .write_record(&key, &released, Guard::Match(version))
+            .await?;
+        Ok(written.is_some())
+    }
+
+    /// Hands an open epoch off to `target` by writing the record naming
+    /// it at the next epoch, which recovers this one: the target claims and
+    /// opens it when a request reaches it. Answers whether the record still
+    /// named this leader at `epoch`. This node must not claim the object
+    /// again.
+    pub async fn transfer(
+        &self,
+        namespace: &str,
+        actor: &str,
+        epoch: u64,
+        target: &str,
+    ) -> Result<bool> {
+        let key = leader_key(namespace, actor);
+        self.claimed.borrow_mut().remove(&key);
+        self.routes.borrow_mut().remove(&key);
+        let Some((body, version)) = self.bucket.get(&key).await? else {
+            return Ok(false);
+        };
+        let record: LeaderRecord = serde_json::from_slice(&body)?;
+        if record.node != self.registry.node() || record.epoch != epoch {
+            return Ok(false);
+        }
+        let moved = record.successor(target);
+        let written = self
+            .write_record(&key, &moved, Guard::Match(version))
             .await?;
         Ok(written.is_some())
     }

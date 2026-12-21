@@ -318,6 +318,7 @@ class WorkerdAdminImpl final: public admin::WorkerdAdmin::Server {
   kj::Promise<void> removeWorker(RemoveWorkerContext context) override;
   kj::Promise<void> dispatchScheduled(DispatchScheduledContext context) override;
   kj::Promise<void> repointBinding(RepointBindingContext context) override;
+  kj::Promise<void> moveActors(MoveActorsContext context) override;
 
  private:
   // For the checks on what a dynamically added Worker may configure.

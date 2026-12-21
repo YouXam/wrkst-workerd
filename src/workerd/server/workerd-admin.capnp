@@ -45,6 +45,18 @@ struct RepointBindingResult {
   }
 }
 
+struct MoveActorsResult {
+  union {
+    # The number of objects handed off to the target member.
+    moved @0 :UInt32;
+    # `serviceName` names no Worker service of this instance.
+    notFound @1 :Void;
+    # The target address names no live, non-draining holder of the Worker's namespaces.
+    unavailable @2 :Void;
+    error @3 :Text;
+  }
+}
+
 struct WorkerCpu {
   # One Worker service's cumulative CPU time spent running its JavaScript: the time its isolate
   # was held under lock, on the threads that served it, since this process compiled the service.
@@ -111,4 +123,15 @@ interface WorkerdAdmin {
   # address.
   repointBinding @4 (serviceName :Text, bindingName :Text, targetService :Text, address :Text)
       -> (result :RepointBindingResult);
+
+  # Hands about `share` (0..1) of the Durable Objects this instance leads for `serviceName`'s
+  # clustered namespaces to the cluster member advertising `address`, hottest first by recent
+  # request heat. Each is stopped like a removal's handoff (WebSockets close with 1001, work in
+  # flight finishes within the stop timeout, then the object is uploaded and its leader record
+  # names the target at the next epoch), so the target opens it from the bucket on its next
+  # request and this instance does not claim it again. A `share` below 1 leaves at least one
+  # object here. `unavailable` answers an address with no live, non-draining member that holds
+  # every one of the Worker's clustered namespaces.
+  moveActors @5 (serviceName :Text, share :Float32, address :Text)
+      -> (result :MoveActorsResult);
 }

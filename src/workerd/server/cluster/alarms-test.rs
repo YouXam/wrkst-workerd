@@ -32,6 +32,36 @@ fn at(at_ms: u64, actor: &str) -> (u64, String) {
     (at_ms, actor.to_owned())
 }
 
+/// Live, listed registries for `holders` that advertise `namespace`; any
+/// other name is live and holds nothing.
+async fn enrolled(
+    bucket: &Bucket,
+    holders: &[&str],
+    live: &[&str],
+) -> Vec<std::rc::Rc<Registry>> {
+    let registries: Vec<_> = live
+        .iter()
+        .chain(holders.iter().filter(|h| !live.contains(h)))
+        .map(|name| {
+            let registry = Registry::new(bucket.clone(), name, &format!("{name}:1"), 100_000);
+            if holders.contains(name) {
+                registry.add_namespace("ns");
+            }
+            std::rc::Rc::new(registry)
+        })
+        .collect();
+    for registry in &registries {
+        let _ = bucket
+            .delete(&format!("nodes/{}.json", registry.node()))
+            .await;
+        registry.renew(0).await.unwrap();
+    }
+    for registry in &registries {
+        registry.peers(0).await.unwrap();
+    }
+    registries
+}
+
 #[test]
 fn a_node_lists_its_entries_earliest_first() {
     block_on(async {
@@ -175,15 +205,17 @@ fn survivors_split_a_dead_nodes_alarms() {
         let live: Vec<String> = ["a", "b"].map(String::from).into();
         let (a, b) = (
             Index::new(bucket.clone(), "a", 0, 0),
-            Index::new(bucket, "b", 0, 0),
+            Index::new(bucket.clone(), "b", 0, 0),
         );
         // `a` already leads object 0 with a later alarm: its index keeps
         // that, and the adopted one only wakes the object early.
         a.arm("ns", "0", Some("name0"), Some(500)).await.unwrap();
+        let live_nodes: Vec<&str> = live.iter().map(String::as_str).collect();
+        let regs = enrolled(&bucket, &["a", "b"], &live_nodes).await;
         let dead_nodes = ["d".to_owned()];
         let (mut by_a, mut by_b) = (Vec::new(), Vec::new());
-        a.adopt(&live, &dead_nodes, |x| by_a.push(x)).await;
-        b.adopt(&live, &dead_nodes, |x| by_b.push(x)).await;
+        a.adopt(&regs[0], 0, &dead_nodes, |x| by_a.push(x)).await;
+        b.adopt(&regs[1], 0, &dead_nodes, |x| by_b.push(x)).await;
         assert!(alarms.list("d").await.unwrap().is_empty());
         let (in_a, in_b) = (
             alarms.list("a").await.unwrap(),
@@ -209,8 +241,10 @@ fn adopting_a_namespace_brings_its_entries_from_any_node() {
         let stale = Index::new(bucket.clone(), "n3", 0, 0);
         stale.arm("ns", "a", Some("room"), Some(90)).await.unwrap();
         let here = Index::new(bucket.clone(), "n2", 0, 0);
+        let regs = enrolled(&bucket, &["n2"], &["n2", "n3"]).await;
         let mut adopted = Vec::new();
-        here.adopt_namespace("ns", |a| adopted.push(a)).await;
+        here.adopt_namespace("ns", &regs[0], 0, |a| adopted.push(a))
+            .await;
         assert_eq!(
             adopted,
             [Adopted {
@@ -234,10 +268,13 @@ fn adopting_its_own_namespace_keeps_the_entry() {
     block_on(async {
         let bucket = Bucket::memory("");
         let alarms = Alarms::new(bucket.clone());
-        let index = Index::new(bucket, "n1", 0, 0);
+        let index = Index::new(bucket.clone(), "n1", 0, 0);
         index.arm("ns", "a", Some("room"), Some(50)).await.unwrap();
+        let regs = enrolled(&bucket, &["n1"], &["n1"]).await;
         let mut adopted = Vec::new();
-        index.adopt_namespace("ns", |a| adopted.push(a)).await;
+        index
+            .adopt_namespace("ns", &regs[0], 0, |a| adopted.push(a))
+            .await;
         assert_eq!(adopted.len(), 1);
         assert_eq!(adopted[0].at_ms, 50);
         assert_eq!(listed(&alarms, "n1").await, [at(50, "a")]);
@@ -259,11 +296,78 @@ fn forgetting_a_namespace_leaves_its_entries_for_the_next_holder() {
         index.tidy().await;
         assert_eq!(listed(&alarms, "n1").await, [at(50, "a"), at(60, "b")]);
         // The next holder on this node keeps the entry and schedules it.
+        let regs = enrolled(&bucket, &["n1"], &["n1"]).await;
         let mut adopted = Vec::new();
-        index.adopt_namespace("ns", |a| adopted.push(a)).await;
+        index
+            .adopt_namespace("ns", &regs[0], 0, |a| adopted.push(a))
+            .await;
         assert_eq!(adopted.len(), 1);
         assert_eq!(adopted[0].at_ms, 50);
         assert_eq!(listed(&alarms, "n1").await, [at(50, "a"), at(60, "b")]);
+    });
+}
+
+#[test]
+fn a_live_holders_alarms_are_not_adopted() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let holder = Index::new(bucket.clone(), "h1", 0, 0);
+        holder.arm("ns", "a", None, Some(50)).await.unwrap();
+        let regs = enrolled(&bucket, &["h1", "h2"], &["h1", "h2"]).await;
+        let other = Index::new(bucket.clone(), "h2", 0, 0);
+        let mut adopted = Vec::new();
+        other
+            .adopt(&regs[1], 0, &["h1".to_owned()], |x| adopted.push(x))
+            .await;
+        assert!(adopted.is_empty());
+        assert_eq!(listed(&alarms, "h1").await, [at(50, "a")]);
+        assert_eq!(listed(&alarms, "h2").await, []);
+    });
+}
+
+#[test]
+fn alarms_of_a_node_that_dropped_the_namespace_go_only_to_holders() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let dropped = Index::new(bucket.clone(), "old", 0, 0);
+        dropped.arm("ns", "a", None, Some(50)).await.unwrap();
+        dropped.arm("other", "b", None, Some(60)).await.unwrap();
+        let regs = enrolled(&bucket, &["holder"], &["holder", "old", "bystander"]).await;
+        let bystander = Index::new(bucket.clone(), "bystander", 0, 0);
+        let mut adopted = Vec::new();
+        bystander
+            .adopt(&regs[0], 0, &["old".to_owned()], |x| adopted.push(x))
+            .await;
+        assert!(adopted.is_empty());
+        assert_eq!(listed(&alarms, "old").await, [at(50, "a"), at(60, "b")]);
+        let holder = Index::new(bucket.clone(), "holder", 0, 0);
+        holder
+            .adopt(&regs[0], 0, &["old".to_owned()], |x| adopted.push(x))
+            .await;
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].actor, "a");
+        assert_eq!(listed(&alarms, "holder").await, [at(50, "a")]);
+        assert_eq!(listed(&alarms, "old").await, [at(60, "b")]);
+    });
+}
+
+#[test]
+fn alarms_stay_when_no_live_holder_exists() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let alarms = Alarms::new(bucket.clone());
+        let dead = Index::new(bucket.clone(), "d", 0, 0);
+        dead.arm("ns", "a", None, Some(50)).await.unwrap();
+        let regs = enrolled(&bucket, &[], &["live"]).await;
+        let live = Index::new(bucket.clone(), "live", 0, 0);
+        let mut adopted = Vec::new();
+        live.adopt(&regs[0], 0, &["d".to_owned()], |x| adopted.push(x))
+            .await;
+        assert!(adopted.is_empty());
+        assert_eq!(listed(&alarms, "d").await, [at(50, "a")]);
+        assert_eq!(listed(&alarms, "live").await, []);
     });
 }
 
@@ -308,9 +412,11 @@ impl crate::Store for Flaky {
     }
 }
 
-async fn adopt(index: &Index, live: &[String], dead: &[String]) -> usize {
+async fn adopt(bucket: &Bucket, index: &Index, live: &[String], dead: &[String]) -> usize {
+    let live_nodes: Vec<&str> = live.iter().map(String::as_str).collect();
+    let regs = enrolled(bucket, &live_nodes, &live_nodes).await;
     let mut n = 0;
-    index.adopt(live, dead, |_| n += 1).await;
+    index.adopt(&regs[0], 0, dead, |_| n += 1).await;
     n
 }
 
@@ -330,14 +436,14 @@ fn a_failed_adoption_still_schedules_and_retries() {
         let a = Index::new(bucket.clone(), "a", 0, 0);
         fail.set(true);
         // Indexed here but still there: every one is scheduled once.
-        assert_eq!(adopt(&a, &live, &dead_nodes).await, 8);
+        assert_eq!(adopt(&bucket, &a, &live, &dead_nodes).await, 8);
         assert_eq!(
             Alarms::new(bucket.clone()).list("d").await.unwrap().len(),
             8
         );
         fail.set(false);
         // Again, which only schedules what is scheduled already.
-        assert_eq!(adopt(&a, &live, &dead_nodes).await, 8);
+        assert_eq!(adopt(&bucket, &a, &live, &dead_nodes).await, 8);
         assert!(Alarms::new(bucket).list("d").await.unwrap().is_empty());
     });
 }
@@ -351,13 +457,13 @@ fn adopting_an_earlier_alarm_of_a_known_object_keeps_it_earlier() {
             Index::new(bucket.clone(), "d", 0, 0),
             Index::new(bucket.clone(), "c", 0, 0),
         );
-        let a = Index::new(bucket, "a", 0, 0);
+        let a = Index::new(bucket.clone(), "a", 0, 0);
         let live = ["a".to_owned()];
         d.arm("ns", "x", None, Some(100)).await.unwrap();
-        adopt(&a, &live, &["d".to_owned()]).await;
+        adopt(&bucket, &a, &live, &["d".to_owned()]).await;
         // c claimed x and moved its alarm earlier, then died.
         c.arm("ns", "x", None, Some(50)).await.unwrap();
-        adopt(&a, &live, &["c".to_owned()]).await;
+        adopt(&bucket, &a, &live, &["c".to_owned()]).await;
         a.tidy().await;
         assert_eq!(listed(&alarms, "a").await, [at(50, "x")]);
     });
@@ -480,6 +586,7 @@ mod dst {
             let index = Index::new(bucket.clone(), &id, GRACE, ORPHANS_EVERY);
             self.indexes.push(Some(Rc::new(index)));
             let registry = Registry::new(bucket, &id, "", LEASE);
+            registry.add_namespace(NS);
             self.registries.push(Some(Rc::new(registry)));
             self.world.borrow_mut().nodes.push(Node {
                 id,

@@ -112,7 +112,7 @@ async fn close_hibernated_for_handoff(manager: Option<KjRc<ffi::HibernationManag
 /// How often a handoff checks whether the object's requests ended.
 const HANDOFF_POLL: Duration = Duration::from_millis(10);
 /// How many objects a draining instance releases at once.
-const HANDOFFS_AT_ONCE: usize = 32;
+pub(crate) const HANDOFFS_AT_ONCE: usize = 32;
 /// How many actors a stopping instance stops between turns of its event loop.
 const STOPS_AT_ONCE: usize = 64;
 
@@ -215,6 +215,9 @@ impl ActorNamespace {
     /// now on, while its objects hand off.
     pub fn begin_removal(&self) {
         self.removing.set(true);
+        if let (Some(node), Some(unique_key)) = (self.cluster.get(), self.unique_key()) {
+            node.forget_namespace(unique_key);
+        }
     }
 
     /// Puts a durable namespace on disk under the cluster's control; before `link`.
@@ -568,10 +571,49 @@ impl ActorNamespace {
         let handoffs = actors.values().map(|c| {
             *c.handoff.borrow_mut() = Some(watch::channel(false).0);
             let ns = Weak::clone(&self.this);
-            let handoff = Rc::clone(c).hand_off(ns, in_flight, Rc::clone(slots));
-            (c.heat.get(), handoff.boxed_local())
+            let handoff = Rc::clone(c).hand_off(ns, in_flight, Rc::clone(slots), None);
+            (c.heat.get(), handoff.map(|_| ()).boxed_local())
         });
         handoffs.collect()
+    }
+
+    /// Root objects this instance leads for the namespace, with their heat, for a move.
+    pub(crate) fn led_roots(&self) -> Vec<(String, Heat)> {
+        self.actors
+            .borrow()
+            .values()
+            .filter(|c| c.led.borrow().is_some() && c.handoff.borrow().is_none())
+            .map(|c| (c.key.clone(), c.heat.get()))
+            .collect()
+    }
+
+    /// The handoffs of this namespace's objects named `keys` to `target`; each is marked as
+    /// being handed off at once, so no new request starts on it, and answers whether it moved.
+    pub(crate) fn hand_off_to(
+        &self,
+        keys: &[String],
+        target: &str,
+        in_flight: Instant,
+        slots: &Rc<tokio::sync::Semaphore>,
+    ) -> Vec<LocalBoxFuture<'static, bool>> {
+        let actors = self.actors.borrow();
+        let mut handoffs = Vec::new();
+        for key in keys {
+            let Some(container) = actors.get(key) else {
+                continue;
+            };
+            if container.led.borrow().is_none() || container.handoff.borrow().is_some() {
+                continue;
+            }
+            *container.handoff.borrow_mut() = Some(watch::channel(false).0);
+            let ns = Weak::clone(&self.this);
+            handoffs.push(
+                Rc::clone(container)
+                    .hand_off(ns, in_flight, Rc::clone(slots), Some(target.to_owned()))
+                    .boxed_local(),
+            );
+        }
+        handoffs
     }
 
     /// Aborts every actor and deletes the namespace's storage and alarms.
@@ -1018,8 +1060,9 @@ impl Channel for RoutedChannel {
             };
             if matches!(&*resolved, Resolved::Remote(..))
                 && let Some(node) = namespace.cluster()
-                && node.cluster.is_draining()
             {
+                // Name this node, so that the peer forgets a route to it from before a
+                // handoff or a move: it answers the object itself or routes on.
                 ffi::request_metadata_set_forwarded_by(metadata.as_mut(), node.cluster.node());
             }
             let hook = MovedHook {
@@ -1839,7 +1882,8 @@ impl ActorContainer {
         ns: Weak<ActorNamespace>,
         in_flight: Instant,
         slots: Rc<tokio::sync::Semaphore>,
-    ) {
+        target: Option<String>,
+    ) -> bool {
         // The object's WebSockets close with 1001 now, not when the in-flight deadline aborts
         // the actor.
         self.close_websockets_for_handoff();
@@ -1850,25 +1894,32 @@ impl ActorContainer {
         }
         let later = moved(&format!("{}: this node is draining", self.key));
         let led = self.stop(self.cancelled(), Some(later));
-        if let Some(ns) = ns.upgrade() {
-            ns.remove_container(&self);
-            let Ok(_slot) = slots.acquire().await else {
-                return;
-            };
-            let unique_key = ns.unique_key().unwrap_or_default();
-            if ns.container().is_some()
-                && let Err(e) =
-                    ffi::factory_stop_container(ns.factory.raw(), unique_key, &self.key).await
-            {
-                let e = crate::Error::from(e);
-                tracing::warn!("stopping {}'s container: {}", self.key, e.description());
-            }
-            if let Some(led) = led
-                && led.hand_off().await
-            {
-                ns.clear_storage(&self.key);
-            }
+        let Some(ns) = ns.upgrade() else {
+            return false;
+        };
+        ns.remove_container(&self);
+        let Ok(_slot) = slots.acquire().await else {
+            return false;
+        };
+        let unique_key = ns.unique_key().unwrap_or_default();
+        if ns.container().is_some()
+            && let Err(e) =
+                ffi::factory_stop_container(ns.factory.raw(), unique_key, &self.key).await
+        {
+            let e = crate::Error::from(e);
+            tracing::warn!("stopping {}'s container: {}", self.key, e.description());
         }
+        let Some(led) = led else {
+            return false;
+        };
+        let moved = match target {
+            Some(target) => led.hand_off_to(target).await,
+            None => led.hand_off().await,
+        };
+        if moved {
+            ns.clear_storage(&self.key);
+        }
+        moved
     }
 
     /// Resets the actor's SQLite database while its connection is open, ahead of an abort that
