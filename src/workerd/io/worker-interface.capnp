@@ -1166,4 +1166,9 @@ interface WorkerdDebugPort {
       -> (durable :Bool, uniqueKey :Text);
   # Describes a Durable Object class's namespace, for a binding in another instance: whether it is
   # durable, and its uniqueKey. Fails when the service or class is not there.
+
+  registerActorAlarm @3 (service :Text, className :Text, actorId :Text, name :Text, atMs :UInt64)
+      -> ();
+  # Schedules and durably indexes an alarm for a Durable Object being handed to this instance,
+  # before the old leader clears its own. Fails when the class is not there or cannot serve it.
 }

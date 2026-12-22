@@ -239,6 +239,18 @@ impl ActorNamespace {
         Ok(())
     }
 
+    /// Removes an object's alarm from this namespace's scheduler once another node took it over.
+    pub(crate) fn delete_alarm(&self, actor: &str) {
+        if let Ok(storage) = self.storage() {
+            ffi::actor_storage_delete_alarm(storage, actor);
+        }
+    }
+
+    /// Whether the namespace's Worker is being removed.
+    pub(crate) fn is_removing(&self) -> bool {
+        self.removing.get()
+    }
+
     /// The cluster, for a namespace linked on disk; in-memory namespaces stay local.
     pub(crate) fn cluster(&self) -> Option<&Rc<ClusterNode>> {
         self.directory.get().and_then(|_| self.cluster.get())
@@ -1809,6 +1821,14 @@ impl ActorContainer {
         self.handoff.borrow().as_ref().map(watch::Sender::subscribe)
     }
 
+    /// Gives up a handoff that has not stopped the object: requests waiting for it serve here
+    /// again.
+    fn cancel_handoff(&self) {
+        if let Some(done) = self.handoff.borrow_mut().take() {
+            done.send_replace(true);
+        }
+    }
+
     /// The error of a request still in flight as the object stops for its handoff: it has
     /// reached the object, so it fails as one that may have run, and is not sent again.
     fn cancelled(&self) -> Option<crate::Error> {
@@ -1892,11 +1912,51 @@ impl ActorContainer {
         while self.tree_active() && Instant::now() < in_flight {
             tokio::time::sleep(HANDOFF_POLL).await;
         }
-        let later = moved(&format!("{}: this node is draining", self.key));
-        let led = self.stop(self.cancelled(), Some(later));
         let Some(ns) = ns.upgrade() else {
             return false;
         };
+        // A targeted move takes the object's alarm with it: the target schedules and indexes it
+        // durably before this instance stops serving the object, and keeps it if the target
+        // cannot. The source clears its own only once the move succeeded.
+        let alarm = if target.is_some() {
+            let unique_key = ns.unique_key().unwrap_or_default();
+            ns.cluster()
+                .and_then(|node| node.cluster.armed_alarm(&unique_key, &self.key))
+        } else {
+            None
+        };
+        if let (Some(target), Some((at_ms, name))) = (target.as_deref(), alarm.as_ref()) {
+            let registered = match ns.cluster() {
+                Some(node) => match node.cluster.address(target, cluster::now_ms()) {
+                    Some(address) => match node.connection(target, &address).await {
+                        Ok(connection) => ffi::rpc_client_register_actor_alarm(
+                            &connection.client,
+                            &ns.service,
+                            &ns.class_name,
+                            &self.key,
+                            name.as_deref().unwrap_or_default(),
+                            *at_ms,
+                        )
+                        .await
+                        .map_err(crate::Error::from),
+                        Err(e) => Err(kj::failed!("connecting to {address}: {e}")),
+                    },
+                    None => Err(kj::failed!("target {target} is not live")),
+                },
+                None => Err(kj::failed!("the namespace is not clustered")),
+            };
+            if let Err(e) = registered {
+                tracing::warn!(
+                    "cluster: moving {} to {target}: registering its alarm: {}",
+                    self.key,
+                    e.description()
+                );
+                self.cancel_handoff();
+                return false;
+            }
+        }
+        let later = moved(&format!("{}: this node is draining", self.key));
+        let led = self.stop(self.cancelled(), Some(later));
         ns.remove_container(&self);
         let Ok(_slot) = slots.acquire().await else {
             return false;
@@ -1918,6 +1978,14 @@ impl ActorContainer {
         };
         if moved {
             ns.clear_storage(&self.key);
+            if alarm.is_some() {
+                if let (Some(node), Some(unique_key)) = (ns.cluster(), ns.unique_key())
+                    && let Err(e) = node.cluster.clear_alarm(&unique_key, &self.key).await
+                {
+                    tracing::warn!("cluster: clearing {key}'s alarm entry: {e}", key = self.key);
+                }
+                ns.delete_alarm(&self.key);
+            }
         }
         moved
     }

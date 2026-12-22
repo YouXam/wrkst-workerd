@@ -522,6 +522,16 @@ impl Cluster {
             .await
     }
 
+    /// The alarm this node has armed for `actor` of `ns` (`alarms::Index::armed`).
+    pub fn armed_alarm(&self, ns: &str, actor: &str) -> Option<(u64, Option<String>)> {
+        self.alarms.armed(&namespace_hash(ns), actor)
+    }
+
+    /// Forgets this node's alarm index entry for `actor` of `ns`, once a move took it over.
+    pub async fn clear_alarm(&self, ns: &str, actor: &str) -> Result<()> {
+        self.alarms.clear(&namespace_hash(ns), actor).await
+    }
+
     /// An indexed alarm fired here for an object `leader` leads:
     /// whether to fire it again later (`alarms::Index::elsewhere`).
     pub async fn alarm_elsewhere(

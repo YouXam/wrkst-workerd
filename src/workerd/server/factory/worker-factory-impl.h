@@ -301,6 +301,7 @@ class WorkerdDebugPortImpl final: public rpc::WorkerdDebugPort::Server {
   kj::Promise<void> getEntrypoint(GetEntrypointContext context) override;
   kj::Promise<void> getActor(GetActorContext context) override;
   kj::Promise<void> describeActorNamespace(DescribeActorNamespaceContext context) override;
+  kj::Promise<void> registerActorAlarm(RegisterActorAlarmContext context) override;
 
  private:
   ::rust::Box<ServerHandle> server;

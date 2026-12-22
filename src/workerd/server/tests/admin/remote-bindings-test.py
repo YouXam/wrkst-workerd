@@ -979,11 +979,11 @@ export default {{
             time.sleep(0.05)
         return False
 
-    def alarm_count(self, node, obj_id="watch", timeout=10):
+    def alarm_count(self, node, obj_id="watch", timeout=10, route="Alarm"):
         deadline = time.time() + timeout
         last = 0
         while time.time() < deadline:
-            status, text = request(node.port, "Alarm", f"/stats?id={obj_id}")
+            status, text = request(node.port, route, f"/stats?id={obj_id}")
             if status == 200:
                 last = json.loads(text)["fired"]
                 if last > 0:
@@ -1039,7 +1039,15 @@ export default {{
         bystander_id = self.node_id(root, bystander)
         self.assertTrue(self.wait_for_alarm_files(root, first_id))
         first.kill_process()
-        fired = self.alarm_count(holder, "watch", timeout=20)
+        deadline = time.time() + 20
+        fired = 0
+        while time.time() < deadline:
+            status, text = request(holder.port, "Alarm", "/stats?id=watch")
+            if status == 200:
+                fired = json.loads(text)["fired"]
+                if fired >= len(objects):
+                    break
+            time.sleep(0.2)
         self.assertEqual(fired, len(objects), "not every alarm fired on a holder")
         self.assertEqual(self.alarm_files(root, bystander_id), [])
         time.sleep(0.5)
@@ -1242,6 +1250,59 @@ export default {{
                 (200, "C:2"),
             )
         self.assertLess(time.time() - started, 4.0)
+
+    def test_move_actors_carries_an_alarm_to_the_target(self):
+        root, nodes = self.cluster(2, divisor=20)
+        first, second = nodes
+        source = self.write_source(root, "move-alarm.js", self.alarm_source("A"))
+        self.add(first, f"do Alarm mm-move-alarm tenant/MoveAlarm {source}")
+        self.add(second, f"do Alarm mm-move-alarm tenant/MoveAlarm {source}")
+        self.assertEqual(
+            request(second.port, "MoveAlarm", "/stats?id=watch"),
+            (200, '{"n":0,"fired":0}'),
+        )
+        self.assertEqual(
+            request(first.port, "MoveAlarm", "/set-alarm?id=one&ms=2500"), (200, "set")
+        )
+        first_id = self.node_id(root, first)
+        second_id = self.node_id(root, second)
+        self.assertTrue(self.wait_for_alarm_files(root, first_id))
+        self.assertEqual(
+            first.admin_call(f"move tenant/MoveAlarm 1.0 {second.address}"), "moved 1"
+        )
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if not self.alarm_files(root, first_id) and self.alarm_files(root, second_id):
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.alarm_files(root, first_id), [])
+        self.assertTrue(self.alarm_files(root, second_id))
+        fired = self.alarm_count(second, "watch", timeout=10, route="MoveAlarm")
+        self.assertGreaterEqual(fired, 1, "the moved alarm did not fire on the target")
+
+    def test_move_actors_keeps_alarm_when_target_exits_before_registering(self):
+        root, nodes = self.cluster(2)
+        first, second = nodes
+        source = self.write_source(root, "move-alarm-drop.js", self.alarm_source("A"))
+        self.add(first, f"do Alarm mm-alarm-drop tenant/AlarmDrop {source}")
+        self.add(second, f"do Alarm mm-alarm-drop tenant/AlarmDrop {source}")
+        self.assertEqual(
+            request(first.port, "AlarmDrop", "/stats?id=watch"),
+            (200, '{"n":0,"fired":0}'),
+        )
+        self.assertEqual(request(first.port, "AlarmDrop", "/inc?id=one"), (200, "A:1"))
+        self.assertEqual(request(first.port, "AlarmDrop", "/inc?id=one"), (200, "A:2"))
+        self.assertEqual(
+            request(first.port, "AlarmDrop", "/set-alarm?id=one&ms=4000"), (200, "set")
+        )
+        first_id = self.node_id(root, first)
+        self.assertTrue(self.wait_for_alarm_files(root, first_id))
+        second.kill_process()
+        self.assertEqual(
+            first.admin_call(f"move tenant/AlarmDrop 0.5 {second.address}"), "moved 0"
+        )
+        fired = self.alarm_count(first, "watch", timeout=10, route="AlarmDrop")
+        self.assertGreaterEqual(fired, 1, "the alarm was lost with the failed move")
 
     def test_move_actors_to_a_removing_member_moves_nothing(self):
         root, nodes = self.cluster(2)

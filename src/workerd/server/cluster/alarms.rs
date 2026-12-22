@@ -492,6 +492,26 @@ impl Index {
         }
     }
 
+    /// The alarm this node has armed for `key`, at its earliest time, with the name it carries.
+    pub fn armed(&self, namespace: &str, actor: &str) -> Option<(u64, Option<String>)> {
+        let key = (namespace.to_owned(), actor.to_owned());
+        let armed = self.armed.borrow();
+        let armed = armed.get(&key)?;
+        Some((armed.want?, armed.name.clone()))
+    }
+
+    /// Forgets the alarm this node indexed for `key` and deletes its entry now, for an object
+    /// handed off after the target took the alarm over.
+    pub async fn clear(&self, namespace: &str, actor: &str) -> Result<()> {
+        let key = (namespace.to_owned(), actor.to_owned());
+        self.elsewhere.borrow_mut().remove(&key);
+        let indexed = self.armed.borrow_mut().remove(&key).and_then(|a| a.indexed);
+        if let Some(entry) = indexed {
+            self.alarms.delete(&self.node, &entry).await?;
+        }
+        Ok(())
+    }
+
     /// Forgets what this node has indexed and armed for `namespace`, which a removed Worker left:
     /// the entries in the bucket stay for whoever serves the namespace next, and this node writes
     /// nothing more for it.

@@ -739,6 +739,8 @@ pub mod ffi {
             name: &str,
             at_ms: u64,
         ) -> Result<()>;
+        /// Removes the alarm of root actor `actor` from this namespace's scheduler.
+        fn actor_storage_delete_alarm(storage: &ActorStorage, actor: &str);
         /// Deletes the storage of the facet `name` of the actor numbered `parent_facet_id` (none
         /// for the root), and its descendants'. Nothing for a root actor that never had facets.
         fn actor_storage_delete_facet(
@@ -922,6 +924,16 @@ pub mod ffi {
             service: &str,
             class_name: &str,
         ) -> Result<ActorNamespaceDescription>;
+        /// Schedules and indexes a Durable Object's alarm on a cluster peer, by
+        /// `WorkerdDebugPort.registerActorAlarm`.
+        async fn rpc_client_register_actor_alarm(
+            session: &RpcClient,
+            service: &str,
+            class_name: &str,
+            actor: &str,
+            name: &str,
+            at_ms: u64,
+        ) -> Result<()>;
         /// Sends a custom event (a trace, a JS RPC session, a tail stream, a UDP flow) to the
         /// peer's `WorkerdBootstrap`.
         async fn rpc_client_custom_event(
@@ -1378,6 +1390,24 @@ pub mod ffi {
             service_name: &str,
             class_name: &str,
         ) -> Result<ActorNamespaceDescription>;
+        /// A cluster peer's `registerActorAlarm`.
+        fn register_peer_actor_alarm(
+            self: &ServerHandle,
+            service_name: &str,
+            class_name: &str,
+            actor: &str,
+            name: &str,
+            at_ms: u64,
+        ) -> Box<ResultTask>;
+        /// The debug port's `registerActorAlarm`.
+        fn register_debug_actor_alarm(
+            self: &ServerHandle,
+            service_name: &str,
+            class_name: &str,
+            actor: &str,
+            name: &str,
+            at_ms: u64,
+        ) -> Box<ResultTask>;
         /// A session a cluster peer has open here (`ClusterNode`).
         type PeerSession;
 

@@ -297,6 +297,11 @@ void actor_storage_set_alarm(
   scheduler.setAlarm(key, time);
 }
 
+void actor_storage_delete_alarm(const ActorStorage& storage, ::rust::Str actor) {
+  storage.getImpl().alarmScheduler->deleteAlarm(
+      ActorKey(kj::str(actor), kj::Maybe<kj::String>(kj::none)));
+}
+
 void actor_storage_delete_all(const ActorStorage& storage) {
   storage.getImpl().alarmScheduler->deleteAll();
 }

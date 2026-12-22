@@ -200,6 +200,13 @@ kj::Promise<void> WorkerdDebugPortImpl::describeActorNamespace(
   return kj::READY_NOW;
 }
 
+kj::Promise<void> WorkerdDebugPortImpl::registerActorAlarm(RegisterActorAlarmContext context) {
+  auto params = context.getParams();
+  return result_task_run(
+      server->register_debug_actor_alarm(toRust(params.getService()), toRust(params.getClassName()),
+          toRust(params.getActorId()), toRust(params.getName()), params.getAtMs()));
+}
+
 kj::Promise<void> factory_accept_debug_port(
     const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> stream) {
   auto& impl = factory.getImpl();
@@ -646,6 +653,13 @@ class ClusterPeerPortImpl final: public rpc::WorkerdDebugPort::Server {
     return kj::READY_NOW;
   }
 
+  kj::Promise<void> registerActorAlarm(RegisterActorAlarmContext context) override {
+    auto params = context.getParams();
+    return result_task_run(server->register_peer_actor_alarm(toRust(params.getService()),
+        toRust(params.getClassName()), toRust(params.getActorId()), toRust(params.getName()),
+        params.getAtMs()));
+  }
+
  private:
   ::rust::Box<ServerHandle> server;
   ::rust::Box<PeerSession> session;
@@ -827,6 +841,23 @@ kj::Promise<ActorNamespaceDescription> rpc_client_describe_actor_namespace(
     .durable = response.getDurable(),
     .unique_key = toRustString(response.getUniqueKey()),
   };
+}
+
+kj::Promise<void> rpc_client_register_actor_alarm(const RpcClient& session,
+    ::rust::Str service,
+    ::rust::Str className,
+    ::rust::Str actorId,
+    ::rust::Str name,
+    uint64_t atMs) {
+  auto& impl = session.getImpl();
+  auto peer = impl.session->bootstrap.castAs<rpc::WorkerdDebugPort>();
+  auto request = peer.registerActorAlarmRequest();
+  request.setService(kj::str(service));
+  request.setClassName(kj::str(className));
+  request.setActorId(kj::str(actorId));
+  request.setName(kj::str(name));
+  request.setAtMs(atMs);
+  co_await request.send();
 }
 
 kj::Promise<rust::worker::CustomEventResult> rpc_client_custom_event(const RpcClient& client,

@@ -2911,6 +2911,90 @@ impl ServerHandle {
         namespace_description(&server, service_name, class_name)
             .map_err(|e| kj::failed!("jsg.Error: {e}"))
     }
+
+    /// A cluster peer's `registerActorAlarm`.
+    pub(crate) fn register_peer_actor_alarm(
+        &self,
+        service_name: &str,
+        class_name: &str,
+        actor: &str,
+        name: &str,
+        at_ms: u64,
+    ) -> Box<crate::cluster::ResultTask> {
+        self.register_actor_alarm_task(service_name, class_name, actor, name, at_ms)
+    }
+
+    /// The debug port's `registerActorAlarm`.
+    pub(crate) fn register_debug_actor_alarm(
+        &self,
+        service_name: &str,
+        class_name: &str,
+        actor: &str,
+        name: &str,
+        at_ms: u64,
+    ) -> Box<crate::cluster::ResultTask> {
+        self.register_actor_alarm_task(service_name, class_name, actor, name, at_ms)
+    }
+
+    fn register_actor_alarm_task(
+        &self,
+        service_name: &str,
+        class_name: &str,
+        actor: &str,
+        name: &str,
+        at_ms: u64,
+    ) -> Box<crate::cluster::ResultTask> {
+        let handle = self.server_clone();
+        let (service_name, class_name, actor, name) = (
+            service_name.to_owned(),
+            class_name.to_owned(),
+            actor.to_owned(),
+            name.to_owned(),
+        );
+        Box::new(crate::cluster::ResultTask(Box::pin(async move {
+            let server = handle.server()?;
+            register_actor_alarm(&server, &service_name, &class_name, &actor, &name, at_ms).await
+        })))
+    }
+}
+
+/// Schedules and indexes on this instance an alarm a move is handing over.
+async fn register_actor_alarm(
+    server: &Rc<Server>,
+    service_name: &str,
+    class_name: &str,
+    actor: &str,
+    name: &str,
+    at_ms: u64,
+) -> Result<()> {
+    let service = server
+        .graph()
+        .get(service_name)
+        .ok_or_else(|| kj::failed!("service \"{service_name}\" is not loaded on this instance"))?;
+    let worker = service
+        .as_worker()
+        .ok_or_else(|| kj::failed!("service \"{service_name}\" is not a Worker"))?;
+    let namespace = worker.namespace(class_name).ok_or_else(|| {
+        kj::failed!("service \"{service_name}\" has no Durable Object class \"{class_name}\"")
+    })?;
+    let unique_key = namespace
+        .unique_key()
+        .ok_or_else(|| kj::failed!("Durable Object class \"{class_name}\" is not durable"))?;
+    let node = namespace
+        .cluster()
+        .ok_or_else(|| kj::failed!("Durable Object class \"{class_name}\" is not clustered"))?;
+    if namespace.is_removing() || node.cluster.is_draining() {
+        return Err(kj::failed!(
+            "Durable Object class \"{class_name}\" is not serving on this instance"
+        ));
+    }
+    let name = (!name.is_empty()).then_some(name);
+    namespace.adopt_alarm(actor, name, at_ms)?;
+    node.cluster
+        .opened_alarm(&unique_key, actor, name, at_ms)
+        .await
+        .map_err(|e| kj::failed!("indexing an alarm: {e}"))?;
+    Ok(())
 }
 
 /// Describes the namespace of `service_name`'s class `class_name` on this instance.

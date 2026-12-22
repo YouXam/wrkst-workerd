@@ -384,6 +384,7 @@ kj::Own<ActorStorage> factory_new_actor_storage(const WorkerFactory& factory,
     ::rust::Box<ActorNamespaceHandle> actors);
 void actor_storage_set_alarm(
     const ActorStorage& storage, ::rust::Str actor, ::rust::Str name, uint64_t atMs);
+void actor_storage_delete_alarm(const ActorStorage& storage, ::rust::Str actor);
 void actor_storage_delete_all(const ActorStorage& storage);
 // Facets have numbers only in a directory (SQLite storage). In-memory storage is an ActorCache per
 // actor, in which they have none, and nothing to delete or clone.
@@ -539,6 +540,13 @@ kj::Own<RpcClient> rpc_client_peer_entrypoint(const RpcClient& session,
 // `WorkerdDebugPort.describeActorNamespace`.
 kj::Promise<ActorNamespaceDescription> rpc_client_describe_actor_namespace(
     const RpcClient& session, ::rust::Str service, ::rust::Str className);
+// Schedules and indexes a Durable Object's alarm on a cluster peer before it moves there.
+kj::Promise<void> rpc_client_register_actor_alarm(const RpcClient& session,
+    ::rust::Str service,
+    ::rust::Str className,
+    ::rust::Str actorId,
+    ::rust::Str name,
+    uint64_t atMs);
 kj::Promise<rust::worker::CustomEventResult> rpc_client_custom_event(const RpcClient& client,
     kj::Own<WorkerInterface::CustomEvent> event,
     kj::Maybe<::rust::Str> cfBlobJson);
