@@ -41,6 +41,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -105,6 +109,36 @@ pub struct Local {
     /// The least size of a part but the last, at completion.
     min_part: u64,
     lock: Arc<LocalLock>,
+    #[cfg(test)]
+    hook: Arc<TestHook>,
+}
+
+/// Records the durable-commit steps, and optionally fails at a chosen one, for tests.
+#[cfg(test)]
+#[derive(Default)]
+pub struct TestHook {
+    pub events: Mutex<Vec<String>>,
+    /// An event (prefix) at which the store fails instead of continuing.
+    pub fail_at: Mutex<Option<String>>,
+    /// How many file and directory syncs a write did.
+    pub dir_syncs: AtomicUsize,
+    pub file_syncs: AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestHook {
+    pub fn fail_at(&self, event: &str) {
+        *self
+            .fail_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(event.to_owned());
+    }
+    pub fn clear_fail(&self) {
+        *self
+            .fail_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 struct LocalLock {
@@ -202,6 +236,8 @@ impl Local {
                 process: Mutex::new(()),
                 file: std::fs::File::create(root.join("lock"))?,
             }),
+            #[cfg(test)]
+            hook: Arc::new(TestHook::default()),
         };
         store.sweep()?;
         Ok(store)
@@ -281,11 +317,65 @@ impl Local {
         self.root.join(dir).join(name)
     }
 
-    /// Writes `body` to `dir/name`, by way of `tmp/`.
+    /// A durable commit step, recorded for tests.
+    fn step(&self, event: &str) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.hook
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event.to_owned());
+            if self
+                .hook
+                .fail_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref()
+                .is_some_and(|pattern| event == pattern || event.starts_with(pattern))
+            {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "injected crash at {event}"
+                ))));
+            }
+        }
+        #[cfg(not(test))]
+        let _ = event;
+        Ok(())
+    }
+
+    /// Syncs directory `dir`'s entries.
+    fn sync_dir(&self, dir: &str) -> Result<()> {
+        #[cfg(test)]
+        self.hook.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        self.step(&format!("sync-dir:{dir}"))?;
+        #[cfg(unix)]
+        std::fs::File::open(self.root.join(dir))?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(())
+    }
+
+    /// Writes `body` to `dir/name` durably, by way of `tmp/`: the file is synced before it is
+    /// renamed into place and the directory is synced after, so a reader (or a crash) sees the
+    /// whole old file or the whole new one, never a partial or a vanished one.
     fn save(&self, dir: &str, name: &str, body: &[u8]) -> Result<()> {
         let temp = self.path("tmp", &random());
-        std::fs::write(&temp, body)?;
+        {
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(body)?;
+            file.sync_all()?;
+        }
+        #[cfg(test)]
+        self.hook.file_syncs.fetch_add(1, Ordering::Relaxed);
+        self.step(&format!("before-publish:{dir}"))?;
         std::fs::rename(&temp, self.path(dir, name))?;
+        #[cfg(test)]
+        self.hook.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        self.step(&format!("sync-dir:{dir}"))?;
+        #[cfg(unix)]
+        std::fs::File::open(self.root.join(dir))?.sync_all()?;
+        self.step(&format!("published:{dir}/{name}"))?;
         Ok(())
     }
 
@@ -318,12 +408,16 @@ impl Local {
                 out.write_all(&buf[..n])?;
                 size += n as u64;
             }
+            out.sync_all()?;
             drop(out);
             std::fs::rename(&temp, self.path("blobs", &id))?;
             Ok((md5.finish(), size))
         })();
         match copied {
-            Ok((digest, size)) => Ok((id, digest, size)),
+            Ok((digest, size)) => {
+                self.sync_dir("blobs")?;
+                Ok((id, digest, size))
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&temp);
                 Err(e.into())
@@ -332,6 +426,10 @@ impl Local {
     }
 
     fn drop_blob(&self, id: &str) {
+        #[cfg(test)]
+        {
+            let _ = self.step(&format!("delete:blobs/{id}"));
+        }
         let _ = std::fs::remove_file(self.path("blobs", id));
     }
 
@@ -844,3 +942,30 @@ impl Local {
 #[cfg(test)]
 #[path = "local-test.rs"]
 mod tests;
+
+#[cfg(test)]
+impl Local {
+    pub fn hook(&self) -> Arc<TestHook> {
+        Arc::clone(&self.hook)
+    }
+    pub fn events(&self) -> Vec<String> {
+        self.hook
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    pub fn fail_at(&self, event: &str) {
+        self.hook.fail_at(event);
+    }
+    pub fn clear_fail(&self) {
+        self.hook.clear_fail();
+    }
+    pub fn clear_events(&self) {
+        self.hook
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}

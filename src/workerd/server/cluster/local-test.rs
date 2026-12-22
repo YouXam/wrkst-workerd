@@ -223,3 +223,84 @@ fn a_file_streams_through_the_store() {
         assert_eq!((count("blobs"), count("tmp")), (1, 0));
     });
 }
+
+#[test]
+fn a_write_syncs_its_blob_before_publishing_metadata_and_drops_old_blobs_after() {
+    block_on(async {
+        let dir = dir();
+        let store = Local::open(&dir, MIN_PART).unwrap();
+        let hook = store.hook();
+        let bucket = Bucket::new(store, "p");
+        bucket.put("k", b"one".to_vec(), &[]).await.unwrap();
+        let old_blob = std::fs::read_dir(dir.join("blobs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        hook.events.lock().unwrap().clear();
+        bucket.put("k", b"two".to_vec(), &[]).await.unwrap();
+        let events = hook.events.lock().unwrap().clone();
+        let blob_published = events
+            .iter()
+            .position(|e| e.starts_with("published:blobs/"))
+            .expect("blob published");
+        let blob_dir = events
+            .iter()
+            .position(|e| e == "sync-dir:blobs")
+            .expect("blobs dir synced");
+        let meta_published = events
+            .iter()
+            .position(|e| e.starts_with("published:objects/"))
+            .expect("metadata published");
+        let old_deleted = events
+            .iter()
+            .position(|e| e == &format!("delete:blobs/{old_blob}"))
+            .expect("old blob deleted");
+        let meta_dir = events
+            .iter()
+            .position(|e| e == "sync-dir:objects")
+            .expect("objects dir synced");
+        assert!(
+            blob_dir < blob_published
+                && blob_published < meta_dir
+                && meta_dir < meta_published
+                && meta_published < old_deleted,
+            "{events:?}"
+        );
+        assert!(meta_published < old_deleted, "{events:?}");
+        assert!(hook.file_syncs.load(Ordering::Relaxed) > 0);
+        assert!(hook.dir_syncs.load(Ordering::Relaxed) > 0);
+        // The new write survived a reopen, and only its blob remains.
+        drop(bucket);
+        assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 1);
+        let reopened = local(&dir, MIN_PART);
+        assert_eq!(reopened.get("k").await.unwrap().unwrap().0, b"two");
+    });
+}
+
+#[test]
+fn a_crash_while_publishing_metadata_keeps_the_previous_version_and_its_blob() {
+    block_on(async {
+        let dir = dir();
+        let store = Local::open(&dir, MIN_PART).unwrap();
+        let hook = store.hook();
+        let bucket = Bucket::new(store, "p");
+        bucket.put("k", b"one".to_vec(), &[]).await.unwrap();
+        let (v1, _) = bucket.get("k").await.unwrap().unwrap();
+        // Fail after the blob is durable and before the metadata is published.
+        hook.fail_at("before-publish:objects");
+        let failed = bucket.put("k", b"two".to_vec(), &[]).await;
+        assert!(failed.is_err());
+        hook.clear_fail();
+        // The previous version and its blob are intact.
+        assert_eq!(bucket.get("k").await.unwrap().unwrap().0, b"one");
+        // The next write works; the crashed write's blob is an unreferenced orphan.
+        bucket.put("k", b"three".to_vec(), &[]).await.unwrap();
+        assert_eq!(bucket.get("k").await.unwrap().unwrap().0, b"three");
+        assert!(std::fs::read_dir(dir.join("blobs")).unwrap().count() <= 2);
+        let _ = (v1, hook);
+    });
+}

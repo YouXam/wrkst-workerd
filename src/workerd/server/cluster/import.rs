@@ -277,7 +277,13 @@ pub async fn alarms(bucket: &Bucket, unique_key: &str, rows: &[Alarm]) -> Result
 /// Makes `dir`, a namespace directory the import filled the bucket from, the cluster's
 /// (`claim_directory`) — last, so that a start before the import ends still refuses it.
 pub fn mark(dir: &Path) -> Result<()> {
-    std::fs::write(dir.join(crate::MARKER), "")?;
+    let file = dir.join(crate::MARKER);
+    {
+        let f = std::fs::File::create(&file)?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
