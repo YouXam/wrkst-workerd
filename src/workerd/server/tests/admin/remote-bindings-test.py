@@ -1604,6 +1604,127 @@ export default {{
 }};
 """
 
+    def test_move_actors_under_cpu_load_keeps_requests_and_moves_share(self):
+        root, nodes = self.cluster(3)
+        first, second, caller = nodes
+        source = self.write_source(
+            root,
+            "cpu-load-counter.js",
+            """
+import { DurableObject } from 'cloudflare:workers';
+export class Counter extends DurableObject {
+  async fetch(request) {
+    const until = Date.now() + 160;
+    while (Date.now() < until) {}
+    const n = (await this.ctx.storage.get("n")) ?? 0;
+    await this.ctx.storage.put("n", n + 1);
+    return new Response(String(n));
+  }
+}
+export default { fetch() { return new Response("counter"); } };
+""",
+        )
+        caller_source = self.write_source(
+            root,
+            "cpu-load-caller.js",
+            """
+export default {
+  async fetch(request, env) {
+    const jobs = [];
+    for (let i = 0; i < 16; i++) {
+      jobs.push(
+        env.DO.get(env.DO.idFromName("hot" + i))
+          .fetch("http://do/")
+          .then(async (r) => await r.text())
+          .catch((e) => "ERR:" + e.message)
+      );
+    }
+    return Response.json(await Promise.all(jobs));
+  }
+};
+""",
+        )
+        self.add(first, f"do Counter cpu-load tenant/Load {source}")
+        self.add(second, f"do Counter cpu-load tenant/Load {source}")
+        self.add(
+            caller,
+            f"dobind tenant/LoadCaller {caller_source} DO tenant/Load Counter {first.address}",
+        )
+        # Every hot object starts on first and is already constructed.
+        status, body = request(caller.port, "LoadCaller", timeout=30)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body), ["0"] * 16)
+
+        stop = threading.Event()
+        batches = []
+        errors = []
+
+        def load(index):
+            while not stop.is_set():
+                try:
+                    status, body = request(caller.port, "LoadCaller", timeout=60)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"thread {index}: {e}")
+                    return
+                if status != 200:
+                    errors.append(f"thread {index}: HTTP {status}: {body}")
+                    return
+                batches.append((index, json.loads(body)))
+
+        threads = [threading.Thread(target=load, args=(i,), daemon=True) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        # Let several Promise.all batches reach the 16 objects and queue behind the JS thread.
+        time.sleep(0.8)
+        started = time.time()
+        answer = first.admin_call(f"move tenant/Load 0.5 {second.address}", timeout=60)
+        elapsed = time.time() - started
+        print(f"move under CPU load: {answer} in {elapsed:.3f}s", flush=True)
+        self.assertEqual(answer, "moved 8")
+        # Keep the load running after the move too.
+        time.sleep(0.8)
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=60)
+            self.assertFalse(thread.is_alive(), "load thread did not finish")
+        self.assertEqual(errors, [])
+        self.assertTrue(batches, "no batch ran")
+        bad = [(i, obj, v) for i, b in batches for obj, v in enumerate(b) if v.startswith("ERR:")]
+        if bad:
+            raise AssertionError(
+                f"request failures {bad[:10]}\nFIRST:\n{first.errors()}\nSECOND:\n{second.errors()}\nCALLER:\n{caller.errors()}"
+            )
+
+        per_thread = [[[] for _ in range(16)] for _ in threads]
+        combined = [[] for _ in range(16)]
+        for index, batch in batches:
+            self.assertEqual(len(batch), 16, batch)
+            for obj, value in enumerate(batch):
+                self.assertFalse(value.startswith("ERR:"), f"object {obj}: {value}")
+                n = int(value)
+                per_thread[index][obj].append(n)
+                combined[obj].append(n)
+        for index in range(len(threads)):
+            for obj in range(16):
+                seen = per_thread[index][obj]
+                self.assertTrue(
+                    all(a < b for a, b in zip(seen, seen[1:])),
+                    f"thread {index} object {obj} not increasing: {seen}",
+                )
+        for obj, seen in enumerate(combined):
+            self.assertGreaterEqual(len(seen), 2, f"object {obj} saw too little load")
+            self.assertEqual(
+                sorted(seen), list(range(1, len(seen) + 1)), f"object {obj}: {seen}"
+            )
+
+        first_id = self.node_id(root, first)
+        second_id = self.node_id(root, second)
+        records = self.leader_records(root)
+        self.assertEqual(len(records), 16)
+        self.assertEqual(sum(r.get("node") == first_id for r in records.values()), 8)
+        self.assertEqual(sum(r.get("node") == second_id for r in records.values()), 8)
+        self.assertLess(elapsed, 60.0)
+
     def test_move_actors_waits_for_an_in_flight_request(self):
         root, nodes = self.cluster(3, stop_timeout_ms=300)
         first, second, caller = nodes

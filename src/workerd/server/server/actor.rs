@@ -300,6 +300,13 @@ impl ActorNamespace {
         if let Some(container) = self.led_container(&key) {
             return Ok(Resolved::Here(Client(container)));
         }
+        // An object being handed off from here: its request waits for the handoff to finish
+        // (`RoutedChannel::start_request`), so none starts on this instance at the old epoch.
+        if let Some(container) = self.actors.borrow().get(&key).cloned()
+            && container.handoff.borrow().is_some()
+        {
+            return Ok(Resolved::Here(Client(container)));
+        }
         let cluster = self
             .cluster()
             .ok_or_else(|| kj::failed!("not in a cluster"))?;
@@ -337,8 +344,11 @@ impl ActorNamespace {
             Leader::Remote(..) if remote && cluster.cluster.is_draining() => Err(draining()),
             Leader::Remote(connection, node) => Ok(Resolved::Remote(connection, node)),
             Leader::Here(epoch) => {
-                // A concurrent request may have taken it meanwhile.
-                if let Some(container) = self.led_container(&key) {
+                // A concurrent request may have taken it meanwhile, or its handoff is under way:
+                // wait for that rather than building a container at the old epoch.
+                if let Some(container) = self.actors.borrow().get(&key).cloned()
+                    && (container.led.borrow().is_some() || container.handoff.borrow().is_some())
+                {
                     return Ok(Resolved::Here(Client(container)));
                 }
                 // A container added once the handoff began might never be handed off.
@@ -1964,8 +1974,8 @@ impl ActorContainer {
         }
         let later = moved(&format!("{}: this node is draining", self.key));
         let led = self.stop(self.cancelled(), Some(later));
-        ns.remove_container(&self);
         let Ok(slot) = std::sync::Arc::clone(&slots).acquire_owned().await else {
+            ns.remove_container(&self);
             return false;
         };
         let unique_key = ns.unique_key().unwrap_or_default();
@@ -1977,6 +1987,7 @@ impl ActorContainer {
             tracing::warn!("stopping {}'s container: {}", self.key, e.description());
         }
         let Some(led) = led else {
+            ns.remove_container(&self);
             return false;
         };
         // Once the object stopped, the transfer must finish even if the handoff that started
@@ -1992,6 +2003,10 @@ impl ActorContainer {
                     Some(target) => led.hand_off_to(target).await,
                     None => led.hand_off().await,
                 };
+                // The handoff is done only now: the object's leadership left this instance, so
+                // its old container leaves the map before requests waiting on the handoff wake
+                // and resolve again.
+                ns.remove_container(&_done.0);
                 if moved {
                     ns.clear_storage(&key);
                     if alarm.is_some() {
