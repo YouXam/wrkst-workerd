@@ -14,6 +14,10 @@
 #include <workerd/io/worker-interface.capnp.h>
 #include <workerd/jsg/jsg.h>
 
+#include <kj/function.h>
+#include <kj/map.h>
+#include <kj/mutex.h>
+
 namespace workerd {
 template <typename T>
 class IoOwn;
@@ -385,6 +389,118 @@ class DurableObjectNamespace: public jsg::Object {
       jsg::Optional<GetDurableObjectOptions> options);
 };
 
+// A remote Durable Object namespace binding's target, as the server resolves it on first use.
+struct RemoteActorNamespaceConfig {
+  enum class Kind : uint8_t { UNRESOLVED, DURABLE, EPHEMERAL };
+
+  Kind kind = Kind::UNRESOLVED;
+  kj::Maybe<kj::String> uniqueKey;
+  // Why the last resolution attempt failed, while unresolved.
+  kj::Maybe<kj::String> error;
+
+  RemoteActorNamespaceConfig clone() const {
+    RemoteActorNamespaceConfig copy;
+    copy.kind = kind;
+    KJ_IF_SOME(key, uniqueKey) {
+      copy.uniqueKey = kj::str(key);
+    }
+    KJ_IF_SOME(message, error) {
+      copy.error = kj::str(message);
+    }
+    return copy;
+  }
+};
+
+// One remote namespace binding's configuration, shared between the server (which sets it once
+// resolved) and the JS binding object (which reads it).
+class RemoteActorNamespaceConfigState final: public kj::Refcounted {
+ public:
+  void set(kj::Maybe<kj::StringPtr> uniqueKey) {
+    auto lock = config.lockExclusive();
+    lock->kind = uniqueKey == kj::none ? RemoteActorNamespaceConfig::Kind::EPHEMERAL
+                                       : RemoteActorNamespaceConfig::Kind::DURABLE;
+    lock->uniqueKey = uniqueKey.map([](kj::StringPtr key) { return kj::str(key); });
+    lock->error = kj::none;
+  }
+
+  void setError(kj::StringPtr message) {
+    auto lock = config.lockExclusive();
+    lock->kind = RemoteActorNamespaceConfig::Kind::UNRESOLVED;
+    lock->uniqueKey = kj::none;
+    lock->error = kj::str(message);
+  }
+
+  RemoteActorNamespaceConfig get() const {
+    auto lock = config.lockShared();
+    return lock->clone();
+  }
+
+ private:
+  kj::MutexGuarded<RemoteActorNamespaceConfig> config;
+};
+
+// The remote namespace bindings of one compiled worker, by actor channel number. Created with the
+// worker and shared with both its globals compile callback and the server.
+class RemoteActorNamespaceStates final: public kj::Refcounted {
+ public:
+  void set(uint channel, kj::Maybe<kj::StringPtr> uniqueKey);
+  void setError(uint channel, kj::StringPtr message);
+  kj::Rc<RemoteActorNamespaceConfigState> get(uint channel) const;
+
+ private:
+  mutable kj::MutexGuarded<kj::HashMap<uint, kj::Rc<RemoteActorNamespaceConfigState>>> states;
+};
+
+// A Durable Object namespace on another cluster instance. Whether it is durable (with a unique key
+// resolved on first use) or ephemeral is unknown when the Worker starts; `get` accepts either a
+// DurableObjectId (durable) or a string actor id (ephemeral), and the durable-only methods fail on
+// an ephemeral namespace.
+class RemoteActorNamespace final: public jsg::Object {
+ public:
+  RemoteActorNamespace(uint channel,
+      kj::Rc<RemoteActorNamespaceConfigState> state,
+      kj::Function<kj::Own<ActorIdFactory>(kj::StringPtr)> makeFactory)
+      : channel(channel),
+        state(kj::mv(state)),
+        makeFactory(kj::mv(makeFactory)) {}
+
+  jsg::Ref<DurableObjectId> newUniqueId(
+      jsg::Lock& js, jsg::Optional<DurableObjectNamespace::NewUniqueIdOptions> options);
+  jsg::Ref<DurableObjectId> idFromName(jsg::Lock& js, kj::String name);
+  jsg::Ref<DurableObjectId> idFromString(jsg::Lock& js, kj::String id);
+  jsg::JsValue get(jsg::Lock& js,
+      jsg::JsValue idOrName,
+      jsg::Optional<DurableObjectNamespace::GetDurableObjectOptions> options,
+      const jsg::TypeHandler<jsg::Ref<DurableObjectId>>& idHandler);
+  jsg::Ref<DurableObject> getByName(jsg::Lock& js,
+      kj::String name,
+      jsg::Optional<DurableObjectNamespace::GetDurableObjectOptions> options);
+  jsg::Ref<DurableObject> getExisting(jsg::Lock& js,
+      jsg::Ref<DurableObjectId> id,
+      jsg::Optional<DurableObjectNamespace::GetDurableObjectOptions> options);
+  jsg::JsValue jurisdiction(jsg::Lock& js, jsg::Optional<kj::Maybe<kj::String>> maybeJurisdiction);
+
+  JSG_RESOURCE_TYPE(RemoteActorNamespace) {
+    JSG_METHOD(newUniqueId);
+    JSG_METHOD(idFromName);
+    JSG_METHOD(idFromString);
+    JSG_METHOD(get);
+    JSG_METHOD(getByName);
+    JSG_METHOD(getExisting);
+    JSG_METHOD(jurisdiction);
+  }
+
+ private:
+  RemoteActorNamespaceConfig resolvedConfig();
+  kj::String durableUniqueKey();
+  ActorIdFactory& durableFactory();
+
+  uint channel;
+  kj::Rc<RemoteActorNamespaceConfigState> state;
+  kj::Function<kj::Own<ActorIdFactory>(kj::StringPtr)> makeFactory;
+  kj::Maybe<kj::Own<ActorIdFactory>> factory;
+};
+
 class GlobalActorOutgoingFactory final: public Fetcher::OutgoingFactory {
  public:
   using ChannelIdOrFactory = kj::OneOf<uint, kj::Own<DurableObjectNamespace::ActorChannelFactory>>;
@@ -545,6 +661,7 @@ class DurableObjectClass: public jsg::Object {
       api::DurableObjectNamespace, api::DurableObjectNamespace::NewUniqueIdOptions,                \
       api::DurableObjectNamespace::GetDurableObjectOptions, api::DurableObjectClass,               \
       api::DurableObjectNamespace::GetDurableObjectOptions::VersionOptions,                        \
-      api::DurableObjectNamespace::GetDurableObjectOptions::RetryOptions
+      api::DurableObjectNamespace::GetDurableObjectOptions::RetryOptions,                          \
+      api::RemoteActorNamespace
 
 }  // namespace workerd::api

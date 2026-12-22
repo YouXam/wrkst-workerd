@@ -97,6 +97,10 @@ struct Global {
     }
     workerLoader @42 :UInt32;
     workerdDebugPort @43 :Void;
+    remoteActorNamespace @44 :UInt32;
+    # A Durable Object namespace on another cluster instance. Its resolved configuration (the
+    # namespace's uniqueKey, or ephemeral) is set on the compiled worker by the server on first
+    # use; until then using the binding fails.
   }
 }
 

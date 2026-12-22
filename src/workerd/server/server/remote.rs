@@ -21,12 +21,10 @@ use std::rc::Weak;
 use kj_rs::KjOwn;
 use worker::Interface;
 use worker::PromisedInterface;
-use workerd_capnp::worker::binding;
 
 use crate::Result;
 use crate::actor::ActorNamespace;
 use crate::bindings::RemoteNamespaceConfig;
-use crate::bindings::RemoteNamespaceConfigs;
 use crate::bridge::ffi;
 use crate::channels::ActorIdHandle;
 use crate::channels::Channel;
@@ -36,7 +34,6 @@ use crate::channels::Persistent;
 use crate::channels::RequestMetadata;
 use crate::channels::TokenUsage;
 use crate::channels::WorkerInterface;
-use crate::cluster::ClusterNode;
 use crate::config::Server;
 use crate::config::Service;
 
@@ -257,21 +254,83 @@ impl Channel for RemoteServiceChannel {
 pub struct RemoteNamespace {
     server: Weak<Server>,
     target: RefCell<RemoteNamespaceTarget>,
+    /// The target namespace's description, once resolved (on first use for a binding's
+    /// namespace). A binding's uniqueKey, once known, stays fixed across `repoint`.
+    config: RefCell<Option<RemoteNamespaceConfig>>,
 }
 
 impl RemoteNamespace {
+    /// A namespace whose target is already described: one made from a channel token.
     pub fn new(server: Weak<Server>, target: RemoteNamespaceTarget) -> Rc<Self> {
+        let config = target
+            .unique_key
+            .as_ref()
+            .map(|unique_key| RemoteNamespaceConfig::Durable {
+                unique_key: unique_key.clone(),
+            });
         Rc::new(Self {
             server,
             target: RefCell::new(target),
+            config: RefCell::new(config),
         })
+    }
+
+    /// A binding's namespace, whose target's description is resolved on first use.
+    pub fn new_lazy(server: Weak<Server>, target: RemoteNamespaceTarget) -> Rc<Self> {
+        Rc::new(Self {
+            server,
+            target: RefCell::new(target),
+            config: RefCell::new(None),
+        })
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        self.config.borrow().is_some()
+    }
+
+    pub fn config(&self) -> Option<RemoteNamespaceConfig> {
+        self.config.borrow().clone()
+    }
+
+    /// Resolves the target's description: whether its class is durable (and its uniqueKey) or
+    /// ephemeral. Cached after the first success; a failure is retried on the next use.
+    pub async fn resolve(self: &Rc<Self>) -> Result<()> {
+        if self.is_resolved() {
+            return Ok(());
+        }
+        let server = self
+            .server
+            .upgrade()
+            .ok_or_else(|| remote_target_unavailable("this instance is shutting down"))?;
+        loop {
+            let target = self.target.borrow().clone();
+            let config = resolve_remote_namespace_config(&server, &target).await?;
+            let current = self.target.borrow();
+            if current.address != target.address || current.service != target.service {
+                // The binding was repointed while its old target was being described.
+                continue;
+            }
+            drop(current);
+            {
+                let mut current = self.target.borrow_mut();
+                match &config {
+                    RemoteNamespaceConfig::Durable { unique_key } => {
+                        current.unique_key = Some(unique_key.clone());
+                    }
+                    RemoteNamespaceConfig::Ephemeral => current.unique_key = None,
+                }
+            }
+            *self.config.borrow_mut() = Some(config);
+            return Ok(());
+        }
     }
 
     pub fn unique_key(&self) -> Option<String> {
         self.target.borrow().unique_key.clone()
     }
 
-    /// Points the namespace at `service` on the instance advertising `address`.
+    /// Points the namespace at `service` on the instance advertising `address`. A resolved
+    /// namespace keeps its uniqueKey.
     pub fn repoint(&self, address: String, service: String) {
         let mut target = self.target.borrow_mut();
         target.address = address;
@@ -478,117 +537,63 @@ pub fn local_namespace_config(
     })
 }
 
-/// One Durable Object namespace binding with a cluster address, as a Worker's config names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteNamespaceBinding {
-    pub address: String,
-    pub service: String,
-    pub class_name: String,
-}
-
-/// Every remote Durable Object namespace binding in `worker`'s bindings, including wrapped
-/// bindings' inner ones.
-pub fn collect_remote_namespace_bindings(
-    worker: workerd_capnp::worker::Reader<'_>,
-) -> capnp::Result<Vec<RemoteNamespaceBinding>> {
-    let mut out = Vec::new();
-    collect_bindings(worker.get_bindings()?, &mut out)?;
-    Ok(out)
-}
-
-fn collect_bindings(
-    bindings: capnp::struct_list::Reader<'_, binding::Owned>,
-    out: &mut Vec<RemoteNamespaceBinding>,
-) -> capnp::Result<()> {
-    for binding in bindings {
-        match binding.which()? {
-            binding::Which::DurableObjectNamespace(designator) => {
-                let designator = designator?;
-                if designator.has_cluster_address() {
-                    let address = designator.get_cluster_address()?.to_str()?;
-                    if !address.is_empty() {
-                        if !designator.has_service_name() {
-                            continue;
-                        }
-                        out.push(RemoteNamespaceBinding {
-                            address: address.to_owned(),
-                            service: designator.get_service_name()?.to_str()?.to_owned(),
-                            class_name: designator.get_class_name()?.to_str()?.to_owned(),
-                        });
-                    }
-                }
-            }
-            binding::Which::Wrapped(wrapped) => {
-                collect_bindings(wrapped?.get_inner_bindings()?, out)?;
-            }
-            _ => {}
-        }
+/// Describes a remote Durable Object namespace binding's target: asks the instance advertising
+/// its address, or resolves locally when the address is this instance's own.
+async fn resolve_remote_namespace_config(
+    server: &Server,
+    target: &RemoteNamespaceTarget,
+) -> Result<RemoteNamespaceConfig> {
+    let Some(cluster) = server.cluster() else {
+        return Err(remote_target_unavailable(
+            "this instance is not in a cluster",
+        ));
+    };
+    if target.address == cluster.own_address() {
+        return local_namespace_config(server, &target.service, &target.class_name)
+            .map_err(|error| remote_target_not_found(&error));
     }
-    Ok(())
-}
-
-/// Describes each remote Durable Object namespace binding target: asks the instance advertising
-/// its address, or resolves locally with `local` when the address is this instance's own.
-pub async fn fetch_remote_namespace_configs(
-    cluster: Option<&Rc<ClusterNode>>,
-    bindings: Vec<RemoteNamespaceBinding>,
-    local: impl Fn(&str, &str) -> std::result::Result<RemoteNamespaceConfig, String>,
-) -> std::result::Result<RemoteNamespaceConfigs, String> {
-    let mut configs = RemoteNamespaceConfigs::new();
-    for binding in bindings {
-        let key = (binding.service.clone(), binding.class_name.clone());
-        if configs.contains_key(&key) {
-            continue;
-        }
-        let Some(cluster) = cluster else {
-            return Err(format!(
-                "Durable Object namespace binding to \"{}\" in \"{}\" on {} needs cluster mode",
-                binding.class_name, binding.service, binding.address
-            ));
-        };
-        let config =
-            if binding.address == cluster.own_address() {
-                local(&binding.service, &binding.class_name).map_err(|e| {
-                    format!(
-                        "Durable Object namespace binding to \"{}\" in \"{}\" on {}: {e}",
-                        binding.class_name, binding.service, binding.address
-                    )
-                })?
-            } else {
-                let node = cluster.node_for_address(&binding.address).await.ok_or_else(|| {
-                format!(
-                    "remote target unavailable: no live cluster instance advertises {} (for \
-                     Durable Object namespace \"{}\" in \"{}\")",
-                    binding.address, binding.class_name, binding.service
-                )
-            })?;
-                let connection =
-                    cluster
-                        .connection(&node, &binding.address)
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "remote target unavailable: {}: {e} (for Durable Object namespace \
-                         \"{}\" in \"{}\")",
-                                binding.address, binding.class_name, binding.service
-                            )
-                        })?;
-                let description = ffi::rpc_client_describe_actor_namespace(
-                    &connection.client,
-                    &binding.service,
-                    &binding.class_name,
-                )
-                .await
-                .map_err(|e| format!("{}: {}", e.what(), e.what()))?;
-                if description.durable {
-                    RemoteNamespaceConfig::Durable {
-                        unique_key: description.unique_key,
-                    }
-                } else {
-                    RemoteNamespaceConfig::Ephemeral
-                }
-            };
-        configs.insert(key, config);
+    let node = cluster
+        .node_for_address(&target.address)
+        .await
+        .ok_or_else(|| {
+            remote_target_unavailable(&format!(
+                "no live cluster instance advertises {}",
+                target.address
+            ))
+        })?;
+    let connection = cluster
+        .connection(&node, &target.address)
+        .await
+        .map_err(|error| remote_target_unavailable(&format!("{}: {error}", target.address)))?;
+    if connection.is_down() {
+        return Err(remote_target_unavailable(&format!(
+            "the connection to {} was lost",
+            target.address
+        )));
     }
-    Ok(configs)
+    let description = ffi::rpc_client_describe_actor_namespace(
+        &connection.client,
+        &target.service,
+        &target.class_name,
+    )
+    .await
+    .map_err(|error| {
+        if connection.is_down() {
+            remote_target_unavailable(&format!("{}: {}", target.address, error.what()))
+        } else {
+            remote_target_not_found(&format!(
+                "service \"{}\" has no Durable Object class \"{}\": {}",
+                target.service,
+                target.class_name,
+                error.what()
+            ))
+        }
+    })?;
+    Ok(if description.durable {
+        RemoteNamespaceConfig::Durable {
+            unique_key: description.unique_key,
+        }
+    } else {
+        RemoteNamespaceConfig::Ephemeral
+    })
 }

@@ -38,6 +38,7 @@ const config :Workerd.Config = (
     ( name = "ingress",
       workerRouter = ( header = "X-Worker-Route", servicePrefix = "tenant/" )
     ),
+    {extra_services}
   ],
   sockets = [
     ( name = "http", address = "*:0", http = (), service = "ingress" ),
@@ -145,16 +146,32 @@ def ws_read_text(sock, rest=b""):
 
 
 class Node:
-    def __init__(self, root, name, bucket, divisor=4):
+    def __init__(
+        self,
+        root,
+        name,
+        bucket,
+        divisor=4,
+        extra_services="",
+        start=True,
+        port=None,
+        cluster_port=None,
+    ):
         self.name = name
-        self.port = free_port()
-        self.cluster_port = free_port()
+        self.port = port if port is not None else free_port()
+        self.cluster_port = cluster_port if cluster_port is not None else free_port()
         self.address = f"127.0.0.1:{self.cluster_port}"
         self.disk = os.path.join(root, name)
         os.makedirs(self.disk)
         config = os.path.join(root, f"{name}.wd-test")
         with open(config, "w") as f:
-            f.write(CONFIG.format(bucket=bucket, divisor=divisor))
+            f.write(
+                CONFIG.format(
+                    bucket=bucket,
+                    divisor=divisor,
+                    extra_services=extra_services,
+                )
+            )
         self.stderr = open(os.path.join(root, f"{name}.stderr"), "w")
         ours, theirs = socket.socketpair()
         self.admin = subprocess.Popen(
@@ -165,24 +182,34 @@ class Node:
             text=True,
         )
         ours.close()
+        self.args = [
+            WORKERD_BINARY,
+            "serve",
+            config,
+            "config",
+            "--experimental",
+            f"--socket-addr=http=127.0.0.1:{self.port}",
+            f"--cluster-addr={self.address}",
+            f"--directory-path=local={self.disk}",
+            f"--admin-fd={theirs.fileno()}",
+        ]
+        self.pass_fds = (theirs.fileno(),)
+        self.theirs = theirs
+        self.process = None
+        if start:
+            self.start()
+
+    def start(self):
+        if self.process is not None:
+            return
         self.process = subprocess.Popen(
-            [
-                WORKERD_BINARY,
-                "serve",
-                config,
-                "config",
-                "--experimental",
-                f"--socket-addr=http=127.0.0.1:{self.port}",
-                f"--cluster-addr={self.address}",
-                f"--directory-path=local={self.disk}",
-                f"--admin-fd={theirs.fileno()}",
-            ],
-            pass_fds=(theirs.fileno(),),
+            self.args,
+            pass_fds=self.pass_fds,
             stdout=subprocess.DEVNULL,
             stderr=self.stderr,
             text=True,
         )
-        theirs.close()
+        self.theirs.close()
 
     def admin_call(self, command, timeout=20):
         self.admin.stdin.write(command + "\n")
@@ -204,6 +231,7 @@ class Node:
             return f.read()[-4000:]
 
     def ready(self):
+        self.start()
         deadline = time.time() + 30
         while time.time() < deadline:
             if self.process.poll() is not None:
@@ -216,15 +244,16 @@ class Node:
         self.fail("does not answer")
 
     def kill_process(self):
-        if self.process.poll() is None:
+        if self.process is not None and self.process.poll() is None:
             self.process.kill()
             self.process.wait()
 
     def stop(self):
         for process in (self.admin, self.process):
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 process.kill()
-            process.wait()
+            if process is not None:
+                process.wait()
         self.stderr.close()
 
 
@@ -758,11 +787,193 @@ export default {
         self.assertEqual(status, 200)
         self.assertTrue(text.startswith("error:remote target not found:"), text)
 
-        # A binding to a service the target does not have is refused when it is added.
-        answer = a_node.admin_call(
-            f"dobind tenant/AdoBad {a_source} DO tenant/NoSuch Counter {b1_node.address}"
+        # A binding to a service the target does not have is accepted when it is added; its
+        # first use fails with the remote target's error.
+        self.add(
+            a_node,
+            f"dobind tenant/AdoBad {a_source} DO tenant/NoSuch Counter {b1_node.address}",
         )
-        self.assertTrue(answer.startswith("error:"), answer)
+        status, text = request(a_node.port, "AdoBad")
+        self.assertEqual(status, 200)
+        self.assertTrue(text.startswith("error:remote target not found:"), text)
+
+    def test_mutually_bound_durable_object_workers_add_cold_and_reach_each_other(self):
+        root, nodes = self.cluster(2)
+        a_node, b_node = nodes
+        def pair_source(label):
+            return f"""
+export class Counter {{
+  constructor(state) {{ this.state = state; }}
+  async fetch() {{
+    const n = ((await this.state.storage.get("n")) ?? 0) + 1;
+    await this.state.storage.put("n", n);
+    return new Response("{label}:" + n);
+  }}
+}}
+export default {{
+  async fetch(request, env) {{
+    const ns = new URL(request.url).pathname === "/peer" ? env.PEER : env.SELF;
+    const stub = ns.get(ns.idFromName("one"));
+    return new Response(await (await stub.fetch("http://do/")).text());
+  }}
+}};
+"""
+        a_source = self.write_source(root, "pair-a.js", pair_source("A"))
+        b_source = self.write_source(root, "pair-b.js", pair_source("B"))
+        # Neither Worker is loaded yet when the first one is added: its binding to the other
+        # must not need the target to exist until it is used.
+        self.add(
+            a_node,
+            f"dopair tenant/A {a_source} Counter pair-a PEER tenant/B Counter {b_node.address}",
+        )
+        self.add(
+            b_node,
+            f"dopair tenant/B {b_source} Counter pair-b PEER tenant/A Counter {a_node.address}",
+        )
+        self.assertEqual(request(a_node.port, "A", "/peer"), (200, "B:1"))
+        self.assertEqual(request(b_node.port, "B", "/peer"), (200, "A:1"))
+        self.assertEqual(request(a_node.port, "A", "/self"), (200, "A:2"))
+        self.assertEqual(request(b_node.port, "B", "/self"), (200, "B:2"))
+
+    def test_remote_ephemeral_durable_object_binding(self):
+        root = tempfile.mkdtemp(prefix="remote-bindings-ephemeral-")
+        self.addCleanup(shutil.rmtree, root, True)
+        bucket = os.path.join(root, "bucket")
+        os.makedirs(bucket)
+        target_source = """
+export class Eph {
+  constructor(state) { this.id = state.id; }
+  async fetch() { return new Response("ef:" + this.id); }
+}
+export default {
+  fetch(request, env) { return env.SELF.get("one").fetch(request); }
+};
+"""
+        target_service = f"""( name = "tenant/Eph", worker = (
+      modules = [(name = "worker.js", esModule = {json.dumps(target_source)})],
+      compatibilityDate = "2026-01-01",
+      durableObjectNamespaces = [(className = "Eph", ephemeralLocal = void)],
+      durableObjectStorage = (localDisk = "local"),
+      bindings = [(name = "SELF", durableObjectNamespace = (className = "Eph"))],
+    ) ),"""
+        target = Node(root, "node0", bucket, extra_services=target_service)
+        caller = Node(root, "node1", bucket)
+        self.addCleanup(caller.stop)
+        self.addCleanup(target.stop)
+        target.ready()
+        caller.ready()
+        caller_source = self.write_source(
+            root,
+            "caller.js",
+            """
+export default {
+  async fetch(request, env) {
+    try {
+      const stub = env.EPH.get("one");
+      return new Response(await (await stub.fetch("http://do/")).text());
+    } catch (e) {
+      return new Response("error:" + e.message);
+    }
+  }
+};
+""",
+        )
+        self.add(
+            caller,
+            f"dobind tenant/Ec {caller_source} EPH tenant/Eph Eph {target.address}",
+        )
+        self.assertEqual(request(caller.port, "Ec"), (200, "ef:one"))
+
+    def test_static_remote_durable_object_binding_starts_before_its_target(self):
+        root = tempfile.mkdtemp(prefix="remote-bindings-static-")
+        self.addCleanup(shutil.rmtree, root, True)
+        bucket = os.path.join(root, "bucket")
+        os.makedirs(bucket)
+        # Ports and addresses are allocated before either process starts, so A's static config
+        # can name B while B is down.
+        first_cluster_port = free_port()
+        second_cluster_port = free_port()
+        first_address = f"127.0.0.1:{first_cluster_port}"
+        second_address = f"127.0.0.1:{second_cluster_port}"
+
+        def static_worker(name, peer_service, peer_address):
+            source = """
+export class Counter {
+  constructor(state) { this.state = state; }
+  async fetch() {
+    const n = ((await this.state.storage.get("n")) ?? 0) + 1;
+    await this.state.storage.put("n", n);
+    return new Response("static:" + n);
+  }
+}
+export default {
+  fetch(request, env) {
+    const stub = env.SELF.get(env.SELF.idFromName("one"));
+    return stub.fetch(request);
+  }
+};
+"""
+            if peer_service is not None:
+                source = source.replace(
+                    """  fetch(request, env) {
+    const stub = env.SELF.get(env.SELF.idFromName("one"));
+    return stub.fetch(request);
+  }""",
+                    """  async fetch(request, env) {
+    try {
+      const stub = env.PEER.get(env.PEER.idFromName("one"));
+      return await stub.fetch("http://do/");
+    } catch (e) {
+      return new Response("error:" + e.message, { status: 500 });
+    }
+  }""",
+                )
+            bindings = """(name = "SELF", durableObjectNamespace = (className = "Counter"))"""
+            if peer_service is not None:
+                bindings += f""",
+        (name = "PEER", durableObjectNamespace = (
+          className = "Counter", serviceName = "{peer_service}",
+          clusterAddress = "{peer_address}"
+        ))"""
+            return f"""( name = "{name}", worker = (
+      modules = [(name = "worker.js", esModule = {json.dumps(source)})],
+      compatibilityDate = "2026-01-01",
+      durableObjectNamespaces = [(className = "Counter", uniqueKey = "static-do")],
+      durableObjectStorage = (localDisk = "local"),
+      bindings = [{bindings}],
+    ) ),"""
+
+        first = Node(
+            root,
+            "node0",
+            bucket,
+            port=free_port(),
+            cluster_port=first_cluster_port,
+            extra_services=static_worker("tenant/Static", "tenant/Target", second_address),
+            start=False,
+        )
+        second = Node(
+            root,
+            "node1",
+            bucket,
+            port=free_port(),
+            cluster_port=second_cluster_port,
+            extra_services=static_worker("tenant/Target", None, None),
+            start=False,
+        )
+        self.addCleanup(first.stop)
+        self.addCleanup(second.stop)
+        first.start()
+        first.ready()
+        # The target is down: the static Worker started, and its first use reports the target
+        # unavailable.
+        status, text = request(first.port, "Static", "/")
+        self.assertEqual(status, 500, text)
+        self.assertIn("remote target unavailable", text)
+        second.start()
+        second.ready()
+        self.assertEqual(request(first.port, "Static", "/"), (200, "static:1"))
+        self.assertEqual(request(second.port, "Target", "/"), (200, "static:2"))
 
     def test_context_exports_token_decodes_on_another_instance(self):
         root, nodes = self.cluster(2)

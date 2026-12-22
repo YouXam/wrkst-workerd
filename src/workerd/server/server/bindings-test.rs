@@ -28,7 +28,6 @@ fn compile(
         message.get_root_as_reader::<worker::Reader>().unwrap(),
         actor_configs,
         &actor_configs["main"],
-        &Default::default(),
         experimental,
     )
     .unwrap()
@@ -208,19 +207,16 @@ fn durable_object_namespaces() {
                 service: None,
                 class_name: "Counter".to_owned(),
                 cluster_address: None,
-                remote_unique_key: None,
             },
             ActorDesignator {
                 service: None,
                 class_name: "Cache".to_owned(),
                 cluster_address: None,
-                remote_unique_key: None,
             },
             ActorDesignator {
                 service: Some("other".to_owned()),
                 class_name: "Remote".to_owned(),
                 cluster_address: None,
-                remote_unique_key: None,
             },
         ]
     );

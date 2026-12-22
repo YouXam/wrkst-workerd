@@ -8,7 +8,9 @@
 // `stats`, `repoint <worker> <binding> <targetService> <address>`,
 // `move <service> <share> <address>`,
 // `svcbind <name> <source> <binding> <targetService> <address> [entrypoint] [propsJson]`,
-// `dobind <name> <source> <binding> <targetService> <class> <address>`, `quit`.
+// `dobind <name> <source> <binding> <targetService> <class> <address>`,
+// `dopair <name> <source> <localClass> <uniqueKey> <binding> <targetService> <targetClass>
+// <address>`, `quit`.
 #include <workerd/server/workerd-admin.capnp.h>
 #include <workerd/server/workerd.capnp.h>
 
@@ -97,6 +99,54 @@ int main(int argc, char** argv) {
           printf("unavailable\n");
           break;
         case admin::MoveActorsResult::Which::ERROR:
+          printf("error: %s\n", result.getError().cStr());
+          break;
+      }
+    } else if (op == "dopair") {
+      // A Worker with a local Durable Object class bound as SELF and a remote namespace binding
+      // to another service's class, for a pair of Workers that bind each other.
+      std::string localClass, targetClass, bindingName, targetService, address;
+      words >> name >> source >> localClass >> uniqueKey >> bindingName >> targetService >>
+          targetClass >> address;
+      auto text = readFile(source);
+      capnp::MallocMessageBuilder message;
+      auto worker = message.initRoot<config::Worker>();
+      worker.setCompatibilityDate("2026-01-01");
+      auto module = worker.initModules(1)[0];
+      module.setName("worker.js");
+      module.setEsModule(text.c_str());
+      auto ns = worker.initDurableObjectNamespaces(1)[0];
+      ns.setClassName(localClass.c_str());
+      ns.setUniqueKey(uniqueKey.c_str());
+      worker.initDurableObjectStorage().setLocalDisk("local");
+      auto bindings = worker.initBindings(2);
+      auto self = bindings[0];
+      self.setName("SELF");
+      self.initDurableObjectNamespace().setClassName(localClass.c_str());
+      auto remote = bindings[1];
+      remote.setName(bindingName.c_str());
+      auto designator = remote.initDurableObjectNamespace();
+      designator.setClassName(targetClass.c_str());
+      designator.setServiceName(targetService.c_str());
+      designator.setClusterAddress(address.c_str());
+      auto request = client.addWorkerRequest();
+      request.setServiceName(name.c_str());
+      request.setDigest(kj::ArrayPtr<const kj::byte>(
+          reinterpret_cast<const kj::byte*>(text.data()), kj::min(text.size(), size_t(32))));
+      request.setWorker(worker.asReader());
+      auto reply = request.send().wait(io.waitScope);
+      auto result = reply.getResult();
+      switch (result.which()) {
+        case admin::AddWorkerResult::Which::ADDED:
+          printf("added\n");
+          break;
+        case admin::AddWorkerResult::Which::ALREADY_LOADED:
+          printf("alreadyLoaded\n");
+          break;
+        case admin::AddWorkerResult::Which::RESTART_REQUIRED:
+          printf("restartRequired: %s\n", result.getRestartRequired().cStr());
+          break;
+        case admin::AddWorkerResult::Which::ERROR:
           printf("error: %s\n", result.getError().cStr());
           break;
       }

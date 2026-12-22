@@ -9,6 +9,7 @@
 #include "single-tenant-policy.h"
 #include "worker-factory.h"
 
+#include <workerd/api/actor.h>
 #include <workerd/api/memory-cache.h>
 #include <workerd/io/io-thread-context.h>
 #include <workerd/server/alarm-scheduler.h>
@@ -198,6 +199,10 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   kj::Vector<kj::Rc<IoChannelFactory::RpcChannel>> rpcChannels;
   kj::Maybe<kj::String> accessBlobHeader;
   bool isDynamic = false;
+
+  // The resolved configuration of the Worker's remote Durable Object namespace bindings, by
+  // actor channel, shared with the JS binding objects the Worker's `env` holds.
+  kj::Rc<api::RemoteActorNamespaceStates> remoteNamespaces;
 
   kj::Maybe<kj::Own<const Worker>> worker;
   // Held from compilation until `worker_set_ctx_exports()` fills the object in; none for a worker

@@ -6,6 +6,7 @@
 
 #include "workerd-api-isolate.h"
 
+#include <workerd/api/actor.h>
 #include <workerd/api/analytics-engine-api/ffi.rs.h>
 #include <workerd/api/bench-api/ffi.rs.h>
 #include <workerd/api/crypto/impl.h>
@@ -453,7 +454,8 @@ Worker::Script::Module WorkerdApi::readModuleConf(config::Worker::Module::Reader
       case config::Worker::Module::COMMON_JS_MODULE: {
         Worker::Script::CommonJsModule result{.body = conf.getCommonJsModule()};
         if (conf.hasNamedExports()) {
-          result.namedExports = KJ_MAP(name, conf.getNamedExports()) -> kj::StringPtr { return name; };
+          result.namedExports =
+              KJ_MAP(name, conf.getNamedExports()) -> kj::StringPtr { return name; };
         }
         return result;
       }
@@ -578,6 +580,7 @@ bool WorkerdApi::isBindingTransferableThroughSnapshot(Global::Reader global) {
     case Global::CRYPTO_KEY:
     case Global::MEMORY_CACHE:
     case Global::WRAPPED:
+    case Global::REMOTE_ACTOR_NAMESPACE:
     case Global::LOOPBACK_SERVICE_STUB:
     case Global::LOOPBACK_EPHEMERAL_ACTOR_NAMESPACE:
     case Global::LOOPBACK_DURABLE_ACTOR_NAMESPACE:
@@ -591,7 +594,8 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
     Global::Reader global,
     CompatibilityFlags::Reader featureFlags,
     api::MemoryCacheProvider& memoryCacheProvider,
-    IsInternalBinding isInternal) {
+    IsInternalBinding isInternal,
+    const api::RemoteActorNamespaceStates* remoteNamespaces) {
   TRACE_EVENT("workerd", "WorkerdApi::createBindingValue()");
   auto context = lock.v8Context();
 
@@ -703,6 +707,17 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
               Persistent::NO));
     }
 
+    case Global::REMOTE_ACTOR_NAMESPACE: {
+      KJ_REQUIRE(remoteNamespaces != nullptr,
+          "a remote Durable Object namespace binding outside a Worker's bindings");
+      auto channel = global.getRemoteActorNamespace();
+      return lock.wrap(context,
+          lock.alloc<api::RemoteActorNamespace>(channel, remoteNamespaces->get(channel),
+              [](kj::StringPtr key) -> kj::Own<ActorIdFactory> {
+        return kj::heap<ActorIdFactoryImpl>(key);
+      }));
+    }
+
     case Global::LOOPBACK_DURABLE_ACTOR_NAMESPACE: {
       auto ns = global.getLoopbackDurableActorNamespace();
       return lock.wrap(context,
@@ -741,8 +756,8 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
         auto env = v8::Object::New(lock.v8Isolate);
         for (auto innerBinding: innerBindings) {
           lock.v8Set(env, innerBinding.getName(),
-              createBindingValue(
-                  lock, innerBinding, featureFlags, memoryCacheProvider, IsInternalBinding::YES));
+              createBindingValue(lock, innerBinding, featureFlags, memoryCacheProvider,
+                  IsInternalBinding::YES, remoteNamespaces));
         }
 
         // obtain exported function to call
@@ -796,8 +811,10 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
   KJ_FAIL_REQUIRE("unknown Global type", global.which());
 }
 
-void WorkerdApi::compileGlobals(
-    jsg::Lock& lockParam, capnp::List<Global>::Reader globals, v8::Local<v8::Object> target) const {
+void WorkerdApi::compileGlobals(jsg::Lock& lockParam,
+    capnp::List<Global>::Reader globals,
+    v8::Local<v8::Object> target,
+    const api::RemoteActorNamespaceStates* remoteNamespaces) const {
   TRACE_EVENT("workerd", "WorkerdApi::compileGlobals()");
   auto& lock = kj::downcast<JsgWorkerdIsolate::Lock>(lockParam);
   lockParam.withinHandleScope([&] {
@@ -806,8 +823,8 @@ void WorkerdApi::compileGlobals(
     for (auto global: globals) {
       lockParam.withinHandleScope([&] {
         // Don't use String's usual TypeHandler here because we want to intern the string.
-        auto value = createBindingValue(
-            lock, global, featureFlags, impl->memoryCacheProvider, IsInternalBinding::NO);
+        auto value = createBindingValue(lock, global, featureFlags, impl->memoryCacheProvider,
+            IsInternalBinding::NO, remoteNamespaces);
         KJ_ASSERT(!value.IsEmpty(), "global did not produce v8::Value");
         lockParam.v8Set(target, global.getName(), value);
       });
@@ -1000,7 +1017,7 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
       builder.add(jsg::modules::ModuleBundle::newFallbackBundle(
           [client = kj::mv(fallbackClient), featureFlags = kj::mv(ownedFeatureFlags),
               sourceToImportType](const jsg::modules::ResolveContext& context) mutable
-          -> kj::Maybe<kj::OneOf<kj::String, kj::Own<jsg::modules::Module>>> {
+              -> kj::Maybe<kj::OneOf<kj::String, kj::Own<jsg::modules::Module>>> {
         auto normalizedSpecifier = kj::str(context.normalizedSpecifier.getHref());
         auto referrer = kj::str(context.referrerNormalizedSpecifier.getHref());
         // The V2 fallback service protocol transmits import attributes as a map.
@@ -1091,7 +1108,7 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
                             jsg::modules::Module::Type::FALLBACK,
                             jsg::modules::Module::newCjsStyleModuleHandler<
                                 api::CommonJsModuleContext, JsgWorkerdIsolate_TypeWrapper>(ptr),
-              KJ_MAP(name, named) {
+                            KJ_MAP(name, named) {
                       return kj::str(name);
                     }).attach(kj::mv(ownedData)));
                   }

@@ -323,7 +323,7 @@ impl ActorClass for DynamicActorClass {
     fn start_request(
         &self,
         metadata: KjOwn<RequestMetadata>,
-        actor: &ffi::ActorHandle,
+        actor: Rc<KjOwn<ffi::ActorHandle>>,
     ) -> Result<KjOwn<WorkerInterface>> {
         self.inner()?.start_request(metadata, actor)
     }

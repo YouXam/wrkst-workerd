@@ -324,20 +324,6 @@ impl Server {
             )));
         }
 
-        let remote_bindings = match crate::remote::collect_remote_namespace_bindings(conf) {
-            Ok(bindings) => bindings,
-            Err(error) => return Ok(AddWorkerOutcome::error(error.to_string())),
-        };
-        let remote_configs = match crate::remote::fetch_remote_namespace_configs(
-            self.cluster(),
-            remote_bindings,
-            |service, class| crate::remote::local_namespace_config(self, service, class),
-        )
-        .await
-        {
-            Ok(configs) => configs,
-            Err(message) => return Ok(AddWorkerOutcome::error(message)),
-        };
         let worker = match WorkerService::new_from_flat(
             Rc::clone(self.factory()),
             &service_name,
@@ -345,7 +331,6 @@ impl Server {
             &words,
             self.actor_configs(),
             &configs,
-            &remote_configs,
             &report,
         )
         .await

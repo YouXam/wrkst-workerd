@@ -589,6 +589,21 @@ pub mod ffi {
         /// while they run.
         async fn worker_wait_until_tasks_empty(worker: &CompiledWorker);
         fn worker_set_ctx_exports(worker: &CompiledWorker, globals: &[u64]) -> Result<()>;
+        /// Sets a remote Durable Object namespace binding's resolved configuration: `durable`
+        /// with its target namespace's `unique_key`, or ephemeral when false.
+        fn worker_set_remote_namespace_config(
+            worker: &CompiledWorker,
+            actor_channel: u32,
+            unique_key: &str,
+            durable: bool,
+        );
+        /// Records why a remote Durable Object namespace binding could not be resolved, for
+        /// the binding's use to fail with until a later resolution succeeds.
+        fn worker_set_remote_namespace_error(
+            worker: &CompiledWorker,
+            actor_channel: u32,
+            message: &str,
+        );
         /// Installs the exporter for this worker's invocation spans; none disables export.
         /// The server selects eligible workers when it links their services.
         fn worker_set_otlp_exporter(worker: &CompiledWorker, exporter: KjMaybe<&OtlpExporter>);

@@ -348,6 +348,137 @@ jsg::Ref<DurableObjectNamespace> DurableObjectNamespace::jurisdiction(
   KJ_UNREACHABLE;
 }
 
+// =======================================================================================
+// Remote Durable Object namespaces
+
+void RemoteActorNamespaceStates::set(uint channel, kj::Maybe<kj::StringPtr> uniqueKey) {
+  kj::Rc<RemoteActorNamespaceConfigState> state;
+  {
+    auto lock = states.lockExclusive();
+    KJ_IF_SOME(existing, lock->find(channel)) {
+      state = existing.addRef();
+    } else {
+      state = kj::rc<RemoteActorNamespaceConfigState>();
+      lock->insert(channel, state.addRef());
+    }
+  }
+  state->set(uniqueKey);
+}
+
+void RemoteActorNamespaceStates::setError(uint channel, kj::StringPtr message) {
+  get(channel)->setError(message);
+}
+
+kj::Rc<RemoteActorNamespaceConfigState> RemoteActorNamespaceStates::get(uint channel) const {
+  auto lock = states.lockExclusive();
+  KJ_IF_SOME(existing, lock->find(channel)) {
+    return existing.addRef();
+  }
+  auto state = kj::rc<RemoteActorNamespaceConfigState>();
+  lock->insert(channel, state.addRef());
+  return state;
+}
+
+RemoteActorNamespaceConfig RemoteActorNamespace::resolvedConfig() {
+  auto config = state->get();
+  if (config.kind == RemoteActorNamespaceConfig::Kind::UNRESOLVED) {
+    KJ_IF_SOME(error, config.error) {
+      JSG_FAIL_REQUIRE(Error, error);
+    }
+    JSG_FAIL_REQUIRE(Error,
+        "remote target unavailable: the remote Durable Object namespace has not been resolved \
+        yet");
+  }
+  return config;
+}
+
+kj::String RemoteActorNamespace::durableUniqueKey() {
+  auto config = resolvedConfig();
+  JSG_REQUIRE(config.kind == RemoteActorNamespaceConfig::Kind::DURABLE, TypeError,
+      "this remote Durable Object namespace is ephemeral");
+  KJ_IF_SOME(key, config.uniqueKey) {
+    return kj::str(key);
+  }
+  KJ_UNREACHABLE;
+}
+
+ActorIdFactory& RemoteActorNamespace::durableFactory() {
+  if (factory == kj::none) {
+    auto key = durableUniqueKey();
+    factory = makeFactory(key);
+  }
+  return *KJ_ASSERT_NONNULL(factory);
+}
+
+jsg::Ref<DurableObjectId> RemoteActorNamespace::newUniqueId(
+    jsg::Lock& js, jsg::Optional<DurableObjectNamespace::NewUniqueIdOptions> options) {
+  return js.alloc<DurableObjectId>(
+      durableFactory().newUniqueId(options.orDefault({}).jurisdiction.orDefault(kj::none)));
+}
+
+jsg::Ref<DurableObjectId> RemoteActorNamespace::idFromName(jsg::Lock& js, kj::String name) {
+  return js.alloc<DurableObjectId>(durableFactory().idFromName(kj::mv(name)));
+}
+
+jsg::Ref<DurableObjectId> RemoteActorNamespace::idFromString(jsg::Lock& js, kj::String id) {
+  return js.alloc<DurableObjectId>(durableFactory().idFromString(kj::mv(id)));
+}
+
+jsg::JsValue RemoteActorNamespace::get(jsg::Lock& js,
+    jsg::JsValue idOrName,
+    jsg::Optional<DurableObjectNamespace::GetDurableObjectOptions> options,
+    const jsg::TypeHandler<jsg::Ref<DurableObjectId>>& idHandler) {
+  auto config = resolvedConfig();
+  if (config.kind == RemoteActorNamespaceConfig::Kind::EPHEMERAL) {
+    JSG_REQUIRE(idOrName.isString(), TypeError, "Actor ID must be a string.");
+    auto actorId = idOrName.toString(js);
+    JSG_REQUIRE(actorId.size() > 0 && actorId.size() <= 2048, TypeError,
+        "Actor ID length must be in the range [1, 2048].");
+    auto& context = IoContext::current();
+    kj::Own<Fetcher::OutgoingFactory> outgoingFactory =
+        kj::heap<LocalActorOutgoingFactory>(channel, kj::mv(actorId));
+    auto fetcher = js.alloc<Fetcher>(
+        context.addObject(kj::mv(outgoingFactory)), Fetcher::RequiresHostAndProtocol::YES, true);
+    auto& handler = KJ_REQUIRE_NONNULL(
+        js.tryGetTypeHandler<jsg::Ref<Fetcher>>(), "Fetcher is missing from the isolate types");
+    return jsg::JsValue(handler.wrap(js, kj::mv(fetcher)));
+  }
+  auto id = JSG_REQUIRE_NONNULL(
+      idHandler.tryUnwrap(js, idOrName), TypeError, "get() expects a Durable Object ID");
+  auto durable = js.alloc<DurableObjectNamespace>(
+      channel, makeFactory(durableUniqueKey()), ActorCallRetriesAllowed::YES, Persistent::NO);
+  auto stub = durable->get(js, kj::mv(id), kj::mv(options));
+  auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<DurableObject>>(),
+      "DurableObject is missing from the isolate types");
+  return jsg::JsValue(handler.wrap(js, kj::mv(stub)));
+}
+
+jsg::Ref<DurableObject> RemoteActorNamespace::getByName(jsg::Lock& js,
+    kj::String name,
+    jsg::Optional<DurableObjectNamespace::GetDurableObjectOptions> options) {
+  auto durable = js.alloc<DurableObjectNamespace>(
+      channel, makeFactory(durableUniqueKey()), ActorCallRetriesAllowed::YES, Persistent::NO);
+  return durable->getByName(js, kj::mv(name), kj::mv(options));
+}
+
+jsg::Ref<DurableObject> RemoteActorNamespace::getExisting(jsg::Lock& js,
+    jsg::Ref<DurableObjectId> id,
+    jsg::Optional<DurableObjectNamespace::GetDurableObjectOptions> options) {
+  auto durable = js.alloc<DurableObjectNamespace>(
+      channel, makeFactory(durableUniqueKey()), ActorCallRetriesAllowed::YES, Persistent::NO);
+  return durable->getExisting(js, kj::mv(id), kj::mv(options));
+}
+
+jsg::JsValue RemoteActorNamespace::jurisdiction(
+    jsg::Lock& js, jsg::Optional<kj::Maybe<kj::String>> maybeJurisdiction) {
+  auto durable = js.alloc<DurableObjectNamespace>(
+      channel, makeFactory(durableUniqueKey()), ActorCallRetriesAllowed::YES, Persistent::NO);
+  auto namespaceObj = durable->jurisdiction(js, kj::mv(maybeJurisdiction));
+  auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<DurableObjectNamespace>>(),
+      "DurableObjectNamespace is missing from the isolate types");
+  return jsg::JsValue(handler.wrap(js, kj::mv(namespaceObj)));
+}
+
 kj::Rc<IoChannelFactory::ActorClassChannel> DurableObjectClass::getChannel(IoContext& ioctx) {
   KJ_SWITCH_ONEOF(channel) {
     KJ_CASE_ONEOF(number, uint) {

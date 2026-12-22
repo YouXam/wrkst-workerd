@@ -97,8 +97,6 @@ pub struct ActorDesignator {
     pub class_name: String,
     /// In cluster mode, the address of the instance serving the class's namespace.
     pub cluster_address: Option<String>,
-    /// For a remote binding, the target namespace's uniqueKey; none for an ephemeral namespace.
-    pub remote_unique_key: Option<String>,
 }
 
 /// A remote Durable Object namespace, as the target instance describes it.
@@ -107,9 +105,6 @@ pub enum RemoteNamespaceConfig {
     Durable { unique_key: String },
     Ephemeral,
 }
-
-/// Remote namespaces by `(service, className)`, for compiling a Worker's bindings to them.
-pub type RemoteNamespaceConfigs = HashMap<(String, String), RemoteNamespaceConfig>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerLoaderDesignator {
@@ -217,7 +212,6 @@ pub fn compile_bindings(
     worker: worker::Reader<'_>,
     actor_configs: &ActorConfigs,
     local_actor_configs: &ActorConfigMap,
-    remote_actor_configs: &RemoteNamespaceConfigs,
     experimental: bool,
 ) -> capnp::Result<CompiledBindings> {
     let mut compiler = Compiler {
@@ -225,7 +219,6 @@ pub fn compile_bindings(
         service_worker_script: worker.has_service_worker_script(),
         actor_configs,
         local_actor_configs,
-        remote_actor_configs,
         experimental,
         depth: 0,
         out: CompiledBindings::default(),
@@ -384,7 +377,6 @@ struct Compiler<'a> {
     service_worker_script: bool,
     actor_configs: &'a ActorConfigs,
     local_actor_configs: &'a ActorConfigMap,
-    remote_actor_configs: &'a RemoteNamespaceConfigs,
     experimental: bool,
     /// How many wrapped bindings deep the binding being compiled is.
     depth: usize,
@@ -699,45 +691,20 @@ impl Compiler<'_> {
                 ));
                 return Ok(false);
             };
-            let Some(config) = self
-                .remote_actor_configs
-                .get(&(service_name.to_owned(), class_name.to_owned()))
-                .cloned()
-            else {
-                self.error(format!(
-                    "{error_context} refers to Durable Object namespace \"{class_name}\" in \
-                     service \"{service_name}\" on another instance, which could not be \
-                     described; the target instance, service or class was not reachable when this \
-                     Worker was added."
-                ));
-                return Ok(false);
-            };
             let channel = len_u32(&self.out.actors);
-            let remote_unique_key = match &config {
-                RemoteNamespaceConfig::Durable { unique_key } => Some(unique_key.clone()),
-                RemoteNamespaceConfig::Ephemeral => None,
-            };
             self.out.actors.push(ActorDesignator {
                 service: Some(service_name.to_owned()),
                 class_name: class_name.to_owned(),
                 cluster_address: Some(cluster_address),
-                remote_unique_key,
             });
             if self.depth == 0 {
                 self.out
                     .actor_bindings
                     .insert(binding_name.to_owned(), channel as usize);
             }
-            match config {
-                RemoteNamespaceConfig::Durable { unique_key } => {
-                    let mut namespace = global.init_durable_actor_namespace();
-                    namespace.set_actor_channel(channel);
-                    namespace.set_unique_key(unique_key.as_str());
-                }
-                RemoteNamespaceConfig::Ephemeral => {
-                    global.set_ephemeral_actor_namespace(channel);
-                }
-            }
+            // Whether the target namespace is durable (and its uniqueKey) or ephemeral is
+            // resolved on first use, once the target may exist.
+            global.set_remote_actor_namespace(channel);
             return Ok(true);
         }
         let actor_configs = self.actor_configs;
@@ -779,7 +746,6 @@ impl Compiler<'_> {
             service: service.map(str::to_owned),
             class_name: class_name.to_owned(),
             cluster_address: None,
-            remote_unique_key: None,
         });
         if self.depth == 0 {
             self.out

@@ -18,6 +18,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::rc::Weak;
 
+use ::worker::Interface as _;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use hashlink::LinkedHashMap;
@@ -35,7 +36,7 @@ use crate::bindings::CompiledBindings;
 use crate::bindings::Designator;
 use crate::bindings::Exports;
 use crate::bindings::LoopbackGlobals;
-use crate::bindings::RemoteNamespaceConfigs;
+use crate::bindings::RemoteNamespaceConfig;
 use crate::bindings::SPECIAL_SUBREQUEST_CHANNEL_COUNT;
 use crate::bindings::compile_bindings;
 use crate::bindings::len_u32;
@@ -203,6 +204,9 @@ pub struct WorkerService {
     binding_slots: BindingSlots,
     /// The bindings that reach another cluster instance, by binding name.
     binding_handles: RefCell<HashMap<String, BindingHandle>>,
+    /// The remote Durable Object namespace bindings, by actor channel number, whose target
+    /// configuration is resolved on first use.
+    remote_namespaces: RefCell<Vec<(u32, Rc<RemoteNamespace>)>>,
     /// Whether this worker rejects every request and actor construction because of config errors
     /// attributed to its deployment.
     broken: Cell<bool>,
@@ -237,7 +241,6 @@ impl WorkerService {
         service_index: u32,
         conf: worker::Reader<'_>,
         actor_configs: &ActorConfigs,
-        remote_actor_configs: &RemoteNamespaceConfigs,
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
@@ -249,7 +252,6 @@ impl WorkerService {
             CompileSource::Configured(service_index),
             actor_configs,
             actor_configs.get(name).unwrap_or(&empty),
-            remote_actor_configs,
             inbound_listeners,
             report,
         )
@@ -272,7 +274,6 @@ impl WorkerService {
         words: &[u64],
         actor_configs: &ActorConfigs,
         local_actor_configs: &ActorConfigMap,
-        remote_actor_configs: &RemoteNamespaceConfigs,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
         Self::from_config(
@@ -282,7 +283,6 @@ impl WorkerService {
             CompileSource::Flat(words),
             actor_configs,
             local_actor_configs,
-            remote_actor_configs,
             Vec::new(),
             report,
         )
@@ -304,21 +304,14 @@ impl WorkerService {
         source: CompileSource<'_>,
         actor_configs: &ActorConfigs,
         local_actor_configs: &ActorConfigMap,
-        remote_actor_configs: &RemoteNamespaceConfigs,
         inbound_listeners: Vec<ffi::InboundListener>,
         report: &Reporter,
     ) -> Result<Rc<Self>> {
         let experimental = factory.experimental();
 
-        let mut bindings = compile_bindings(
-            name,
-            conf,
-            actor_configs,
-            local_actor_configs,
-            remote_actor_configs,
-            experimental,
-        )
-        .map_err(capnp_error)?;
+        let mut bindings =
+            compile_bindings(name, conf, actor_configs, local_actor_configs, experimental)
+                .map_err(capnp_error)?;
         for error in std::mem::take(&mut bindings.errors) {
             report.service_error(name, error);
         }
@@ -415,6 +408,7 @@ impl WorkerService {
             namespaces: RefCell::new(LinkedHashMap::new()),
             binding_slots,
             binding_handles: RefCell::default(),
+            remote_namespaces: RefCell::default(),
             broken: Cell::new(false),
             removed: Cell::new(false),
             active_requests: Cell::new(0),
@@ -516,6 +510,7 @@ impl WorkerService {
             namespaces: RefCell::new(LinkedHashMap::new()),
             binding_slots: BindingSlots::default(),
             binding_handles: RefCell::default(),
+            remote_namespaces: RefCell::default(),
             broken: Cell::new(false),
             removed: Cell::new(false),
             active_requests: Cell::new(0),
@@ -928,6 +923,15 @@ impl WorkerService {
             .as_ref()
             .and_then(|server| server.otlp_exporter(self.service_name.as_deref()));
         ffi::worker_set_otlp_exporter(&self.worker, exporter.into());
+        *self.remote_namespaces.borrow_mut() = channels
+            .actor
+            .iter()
+            .enumerate()
+            .filter_map(|(channel, namespace)| match namespace {
+                Some(Namespace::Remote(namespace)) => Some((channel as u32, Rc::clone(namespace))),
+                _ => None,
+            })
+            .collect();
         *self.channels.borrow_mut() = Some(Rc::new(channels));
         for namespace in self.namespaces.borrow().values() {
             if !namespace.is_linked() {
@@ -1056,7 +1060,85 @@ impl WorkerService {
         self: &Rc<Self>,
         entrypoint: Option<&str>,
         props: Option<KjOwn<Frankenvalue>>,
-        actor: Option<&ffi::ActorHandle>,
+        actor: Option<Rc<KjOwn<ffi::ActorHandle>>>,
+        metadata: KjOwn<RequestMetadata>,
+        is_tracer: bool,
+    ) -> Result<KjOwn<WorkerInterface>> {
+        if self
+            .remote_namespaces
+            .borrow()
+            .iter()
+            .any(|(_, namespace)| !namespace.is_resolved())
+        {
+            let this = Rc::clone(self);
+            let entrypoint = entrypoint.map(str::to_owned);
+            return Ok(::worker::PromisedInterface::new(async move {
+                this.resolve_remote_namespaces().await?;
+                this.start_request_resolved(
+                    entrypoint.as_deref(),
+                    props,
+                    actor,
+                    metadata,
+                    is_tracer,
+                )
+            })
+            .into_kj());
+        }
+        self.start_request_resolved(entrypoint, props, actor, metadata, is_tracer)
+    }
+
+    /// Resolves the targets of the Worker's remote Durable Object namespace bindings, which are
+    /// needed before its JS runs: their unique keys derive actor IDs synchronously and decide
+    /// whether the binding is durable or ephemeral.
+    async fn resolve_remote_namespaces(self: &Rc<Self>) -> Result<()> {
+        let namespaces: Vec<(u32, Rc<RemoteNamespace>)> = self
+            .remote_namespaces
+            .borrow()
+            .iter()
+            .map(|(channel, namespace)| (*channel, Rc::clone(namespace)))
+            .collect();
+        for (channel, namespace) in namespaces {
+            if namespace.is_resolved() {
+                continue;
+            }
+            match namespace.resolve().await {
+                Ok(()) => match namespace.config() {
+                    Some(RemoteNamespaceConfig::Durable { unique_key }) => {
+                        ffi::worker_set_remote_namespace_config(
+                            &self.worker,
+                            channel,
+                            &unique_key,
+                            true,
+                        );
+                    }
+                    Some(RemoteNamespaceConfig::Ephemeral) => {
+                        ffi::worker_set_remote_namespace_config(&self.worker, channel, "", false);
+                    }
+                    None => {
+                        ffi::worker_set_remote_namespace_error(
+                            &self.worker,
+                            channel,
+                            "remote Durable Object namespace was not resolved",
+                        );
+                    }
+                },
+                Err(error) => {
+                    // Let the Worker run anyway: the binding's own use fails with this error,
+                    // and a later request tries the target again.
+                    let message = error.description();
+                    let message = message.strip_prefix("jsg.Error: ").unwrap_or(message);
+                    ffi::worker_set_remote_namespace_error(&self.worker, channel, message);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_request_resolved(
+        self: &Rc<Self>,
+        entrypoint: Option<&str>,
+        props: Option<KjOwn<Frankenvalue>>,
+        actor: Option<Rc<KjOwn<ffi::ActorHandle>>>,
         metadata: KjOwn<RequestMetadata>,
         is_tracer: bool,
     ) -> Result<KjOwn<WorkerInterface>> {
@@ -1085,7 +1167,7 @@ impl WorkerService {
             &self.worker,
             entrypoint.into(),
             props.into(),
-            actor.into(),
+            actor.as_deref().map(|actor| &**actor).into(),
             Box::new(ChannelFactory(channels)),
             metadata,
             WorkerInterfaceList::new(tails),
@@ -1295,7 +1377,7 @@ impl ActorClass for ActorClassImpl {
     fn start_request(
         &self,
         metadata: KjOwn<RequestMetadata>,
-        actor: &ffi::ActorHandle,
+        actor: Rc<KjOwn<ffi::ActorHandle>>,
     ) -> Result<KjOwn<WorkerInterface>> {
         self.worker
             .start_request(Some(&self.class_name), None, Some(actor), metadata, false)
@@ -1307,6 +1389,7 @@ impl ActorClass for ActorClassImpl {
         actor: &'a ffi::ActorHandle,
     ) -> LocalBoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.worker.resolve_remote_namespaces().await?;
             let channels = self.worker.channels()?;
             let tails = self.worker.start_tails(&channels, false)?;
             Ok(ffi::worker_run_actor_on_hibernate(

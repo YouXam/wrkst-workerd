@@ -29,7 +29,8 @@ class ModuleRegistry;
 
 namespace workerd::api {
 class MemoryCacheProvider;
-}
+class RemoteActorNamespaceStates;
+}  // namespace workerd::api
 
 namespace workerd::server {
 
@@ -103,8 +104,12 @@ class WorkerdApi final: public Worker::Api {
       const Worker::Isolate& isolate) const override;
 
   // Sets each of `globals`, a worker's bindings as the server interpreted them, on `target`.
-  void compileGlobals(
-      jsg::Lock& lock, capnp::List<Global>::Reader globals, v8::Local<v8::Object> target) const;
+  // `remoteNamespaces` holds the resolved configuration of a Worker's remote Durable Object
+  // namespaces, by actor channel; none outside a Worker's `env` bindings.
+  void compileGlobals(jsg::Lock& lock,
+      capnp::List<Global>::Reader globals,
+      v8::Local<v8::Object> target,
+      const api::RemoteActorNamespaceStates* remoteNamespaces = nullptr) const;
 
   // Whether a binding of this kind can be created in the startup-snapshot zygote and transferred
   // to the Worker started from the snapshot. A Worker with a binding of any other kind starts

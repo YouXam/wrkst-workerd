@@ -108,7 +108,7 @@ pub trait ActorClass {
     fn start_request(
         &self,
         metadata: KjOwn<RequestMetadata>,
-        actor: &ffi::ActorHandle,
+        actor: Rc<KjOwn<ffi::ActorHandle>>,
     ) -> Result<KjOwn<WorkerInterface>>;
 
     /// Runs the captured onHibernate handler with this class's I/O channels and tails, and the

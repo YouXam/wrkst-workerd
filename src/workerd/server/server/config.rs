@@ -537,7 +537,7 @@ impl ActorClass for InvalidConfigActorClass {
     fn start_request(
         &self,
         metadata: KjOwn<RequestMetadata>,
-        actor: &ffi::ActorHandle,
+        actor: Rc<KjOwn<ffi::ActorHandle>>,
     ) -> Result<KjOwn<WorkerInterface>> {
         let _ = (metadata, actor);
         Err(kj::failed!(
@@ -1895,8 +1895,8 @@ impl Server {
         let actor_configs =
             collect_actor_configs(config, factory.experimental(), &report).map_err(capnp_error)?;
 
-        // Joined before the services compile: a binding to another instance's Durable Object
-        // namespace asks that instance for the namespace's uniqueKey while its Worker compiles.
+        // Joined before the services compile: a cluster member's services open their actor
+        // storage under a lease, and remote bindings resolve their targets through the cluster.
         let cluster = match cluster_address {
             Some(address) if config.has_cluster() => {
                 make_cluster(&factory, config, address, &report)?
@@ -1914,54 +1914,6 @@ impl Server {
                 .map_err(|e| kj::failed!("joining the cluster: {e}"))?;
         }
 
-        // The namespaces of remote Durable Object bindings, described by the instances that
-        // serve them (or by the actor configs for this instance's own address).
-        let mut remote_actor_configs = crate::bindings::RemoteNamespaceConfigs::new();
-        for service_conf in config.get_services().map_err(capnp_error)? {
-            let Ok(service::Which::Worker(worker_conf)) = service_conf.which() else {
-                continue;
-            };
-            let worker_conf = worker_conf.map_err(capnp_error)?;
-            let name = text(service_conf.get_name())?;
-            let bindings = crate::remote::collect_remote_namespace_bindings(worker_conf)
-                .map_err(capnp_error)?;
-            if bindings.is_empty() {
-                continue;
-            }
-            match crate::remote::fetch_remote_namespace_configs(
-                cluster.as_ref(),
-                bindings,
-                |service, class| {
-                    let Some(configs) = actor_configs.get(service) else {
-                        return Err(format!("service \"{service}\" is not defined"));
-                    };
-                    match configs.get(class) {
-                        Some(ActorConfig::Durable { unique_key, .. }) => {
-                            Ok(crate::bindings::RemoteNamespaceConfig::Durable {
-                                unique_key: unique_key.clone(),
-                            })
-                        }
-                        Some(ActorConfig::Ephemeral { .. }) => {
-                            Ok(crate::bindings::RemoteNamespaceConfig::Ephemeral)
-                        }
-                        None => Err(format!(
-                            "Worker \"{service}\" has no Durable Object namespace for class \
-                             \"{class}\""
-                        )),
-                    }
-                },
-            )
-            .await
-            {
-                Ok(configs) => {
-                    for (key, config) in configs {
-                        remote_actor_configs.entry(key).or_insert(config);
-                    }
-                }
-                Err(message) => report.service_error(&name, message),
-            }
-        }
-
         // Second pass: the services.
         let mut services = Services::default();
         let mut namespaces_by_unique_key: HashMap<String, UniqueKeyHolder> = HashMap::new();
@@ -1974,7 +1926,6 @@ impl Server {
                 index,
                 service_conf,
                 &actor_configs,
-                &remote_actor_configs,
                 inbound_listeners.remove(&name).unwrap_or_default(),
                 overrides,
                 &report,
@@ -2150,13 +2101,13 @@ impl Server {
                     actor.push(None);
                     continue;
                 };
-                let namespace = crate::remote::RemoteNamespace::new(
+                let namespace = crate::remote::RemoteNamespace::new_lazy(
                     Rc::downgrade(self),
                     crate::remote::RemoteNamespaceTarget {
                         address: address.clone(),
                         service: service.clone(),
                         class_name: designator.class_name.clone(),
-                        unique_key: designator.remote_unique_key.clone(),
+                        unique_key: None,
                     },
                 );
                 remote_namespaces.insert(index, Rc::clone(&namespace));
@@ -2426,7 +2377,6 @@ async fn make_service(
     index: u32,
     conf: service::Reader<'_>,
     actor_configs: &ActorConfigs,
-    remote_actor_configs: &crate::bindings::RemoteNamespaceConfigs,
     inbound_listeners: Vec<ffi::InboundListener>,
     overrides: &Overrides,
     report: &Reporter,
@@ -2470,7 +2420,6 @@ async fn make_service(
                 index,
                 worker,
                 actor_configs,
-                remote_actor_configs,
                 inbound_listeners,
                 report,
             )

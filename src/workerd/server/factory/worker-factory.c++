@@ -1339,9 +1339,11 @@ namespace {
 void compileGlobals(jsg::Lock& lock,
     const Worker::Api& api,
     kj::ArrayPtr<const uint64_t> words,
-    v8::Local<v8::Object> target) {
+    v8::Local<v8::Object> target,
+    const api::RemoteActorNamespaceStates* remoteNamespaces = nullptr) {
   capnp::FlatArrayMessageReader reader(asWords(words), CONFIG_READER_OPTIONS);
-  WorkerdApi::from(api).compileGlobals(lock, reader.getRoot<Globals>().getGlobals(), target);
+  WorkerdApi::from(api).compileGlobals(
+      lock, reader.getRoot<Globals>().getGlobals(), target, remoteNamespaces);
 }
 
 }  // namespace
@@ -1501,7 +1503,8 @@ CompiledWorker::Impl::Impl(const WorkerFactory& factory, kj::String name)
     : factory(factory),
       name(kj::mv(name)),
       timerChannel(factory.getImpl().timer, factory.getImpl().monotonicClock),
-      waitUntilTasks(*this) {}
+      waitUntilTasks(*this),
+      remoteNamespaces(kj::rc<api::RemoteActorNamespaceStates>()) {}
 
 void CompiledWorker::Impl::taskFailed(kj::Exception&& exception) {
   KJ_LOG(ERROR, exception);
@@ -1759,9 +1762,10 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     featureFlags = compileFlags(options, conf, *impl->flagsArena, errorReporter);
     source = WorkerdApi::extractSource(impl->name, conf, featureFlags, errorReporter);
     if (conf.hasModuleFallback()) moduleFallback = conf.getModuleFallback();
-    compileBindings = [globals = kj::heapArray(kj::from<Rust>(spec.globals))](
+    compileBindings = [globals = kj::heapArray(kj::from<Rust>(spec.globals)),
+                          remoteNamespaces = impl->remoteNamespaces.addRef()](
                           jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target) {
-      compileGlobals(lock, api, globals, target);
+      compileGlobals(lock, api, globals, target, remoteNamespaces.get());
     };
   } else {
     auto fetched = co_await (*KJ_ASSERT_NONNULL(dynamicSource))();
@@ -2119,6 +2123,22 @@ bool factory_assets_navigation_prefers_asset_serving(
 
 WorkerInfo worker_info(const CompiledWorker& worker) {
   return worker.getImpl().info;
+}
+
+void worker_set_remote_namespace_config(
+    const CompiledWorker& worker, uint32_t actorChannel, ::rust::Str uniqueKey, bool durable) {
+  kj::Maybe<kj::String> key;
+  if (durable) {
+    key = kj::str(kj::ArrayPtr<const char>(uniqueKey.data(), uniqueKey.size()));
+  }
+  worker.getImpl().remoteNamespaces->set(
+      actorChannel, key.map([](kj::String& key) { return kj::StringPtr(key); }));
+}
+
+void worker_set_remote_namespace_error(
+    const CompiledWorker& worker, uint32_t actorChannel, ::rust::Str message) {
+  auto text = kj::str(kj::ArrayPtr<const char>(message.data(), message.size()));
+  worker.getImpl().remoteNamespaces->setError(actorChannel, text);
 }
 
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals) {

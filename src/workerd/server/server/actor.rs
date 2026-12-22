@@ -1615,11 +1615,11 @@ impl ActorContainer {
             None
         };
         if let Some(actor) = running {
-            return client.request_on(metadata, &actor);
+            return client.request_on(metadata, actor);
         }
         Ok(PromisedInterface::new(async move {
             let actor = client.get_actor().await?;
-            client.request_on(metadata, &actor)
+            client.request_on(metadata, actor)
         })
         .into_kj())
     }
@@ -1630,7 +1630,7 @@ impl Client {
     fn request_on(
         self,
         mut metadata: KjOwn<RequestMetadata>,
-        actor: &ffi::ActorHandle,
+        actor: Rc<KjOwn<ffi::ActorHandle>>,
     ) -> Result<KjOwn<WorkerInterface>> {
         let ns = self.namespace()?;
         ns.require_lease()?;
@@ -1861,7 +1861,7 @@ impl ActorContainer {
             let fallback = Option::from(ffi::actor_hibernation_manager(&actor))
                 .or_else(|| self.manager.borrow().clone());
             self.spawn_detached(async move {
-                let mut interface = match client.request_on(metadata, &actor) {
+                let mut interface = match client.request_on(metadata, actor) {
                     Ok(interface) => interface,
                     Err(e) => {
                         tracing::warn!("closing WebSockets for handoff: {}", e.description());

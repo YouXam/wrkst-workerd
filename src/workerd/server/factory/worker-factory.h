@@ -287,6 +287,10 @@ class CompiledWorker final {
 bool factory_assets_navigation_prefers_asset_serving(
     const WorkerFactory& factory, uint32_t configService);
 WorkerInfo worker_info(const CompiledWorker& worker);
+void worker_set_remote_namespace_config(
+    const CompiledWorker& worker, uint32_t actorChannel, ::rust::Str uniqueKey, bool durable);
+void worker_set_remote_namespace_error(
+    const CompiledWorker& worker, uint32_t actorChannel, ::rust::Str message);
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals);
 void worker_set_otlp_exporter(
     const CompiledWorker& worker, kj::Maybe<const OtlpExporter&> exporter);
