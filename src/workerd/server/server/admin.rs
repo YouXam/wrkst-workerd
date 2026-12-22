@@ -517,12 +517,11 @@ impl Server {
                 groups.push((namespace, vec![key]));
             }
         }
-        let deadlines = node.handoff_deadlines();
-        let slots = Rc::new(tokio::sync::Semaphore::new(actor::HANDOFFS_AT_ONCE));
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(actor::HANDOFFS_AT_ONCE));
         let moved = Rc::new(Cell::new(0u32));
         let mut handoffs: Vec<futures::future::LocalBoxFuture<'static, ()>> = Vec::new();
         for (namespace, keys) in groups {
-            for handoff in namespace.hand_off_to(&keys, &target, deadlines.in_flight, &slots) {
+            for handoff in namespace.hand_off_to(&keys, &target, &slots) {
                 let moved = Rc::clone(&moved);
                 handoffs.push(
                     async move {
@@ -534,8 +533,7 @@ impl Server {
                 );
             }
         }
-        let all = futures::future::join_all(handoffs);
-        let _ = tokio::time::timeout_at(deadlines.handoff, all).await;
+        futures::future::join_all(handoffs).await;
         MoveActorsOutcome::moved(moved.get())
     }
 

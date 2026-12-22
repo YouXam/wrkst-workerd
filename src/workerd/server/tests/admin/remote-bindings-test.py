@@ -47,7 +47,7 @@ const config :Workerd.Config = (
     bucket = "file://{bucket}",
     address = "127.0.0.1:0",
     key = "test-cluster-shared-secret-of-32-bytes",
-    stopTimeoutMs = 10000,
+    stopTimeoutMs = {stop_timeout_ms},
     unsafeTimeDivisor = {divisor},
   ),
 );
@@ -152,6 +152,7 @@ class Node:
         name,
         bucket,
         divisor=4,
+        stop_timeout_ms=10000,
         extra_services="",
         start=True,
         port=None,
@@ -169,6 +170,7 @@ class Node:
                 CONFIG.format(
                     bucket=bucket,
                     divisor=divisor,
+                    stop_timeout_ms=stop_timeout_ms,
                     extra_services=extra_services,
                 )
             )
@@ -258,14 +260,20 @@ class Node:
 
 
 class RemoteBindingsTest(unittest.TestCase):
-    def cluster(self, count=2, divisor=4):
+    def cluster(self, count=2, divisor=4, stop_timeout_ms=10000):
         root = tempfile.mkdtemp(prefix="remote-bindings-")
         self.addCleanup(shutil.rmtree, root, True)
         bucket = os.path.join(root, "bucket")
         os.makedirs(bucket)
         nodes = []
         for index in range(count):
-            node = Node(root, f"node{index}", bucket, divisor=divisor)
+            node = Node(
+                root,
+                f"node{index}",
+                bucket,
+                divisor=divisor,
+                stop_timeout_ms=stop_timeout_ms,
+            )
             self.addCleanup(node.stop)
             nodes.append(node)
         for node in nodes:
@@ -1556,6 +1564,123 @@ export default {{
         self.assertNotIn(second_id, [r.get("node") for r in records.values()])
         for obj in objects:
             self.assertEqual(request(first.port, "MoverRm", f"/?id={obj}"), (200, "A:2"))
+
+    def move_load_source(self):
+        return """
+export class Counter {
+  constructor(state) { this.state = state; }
+  async fetch(request) {
+    const ms = Number(new URL(request.url).searchParams.get("ms") || 0);
+    if (ms) await scheduler.wait(ms);
+    const n = (await this.state.storage.get("n")) ?? 0;
+    await this.state.storage.put("n", n + 1);
+    return new Response("ok:" + (n + 1));
+  }
+}
+export default { fetch() { return new Response("counter"); } };
+"""
+
+    def move_load_caller(self, objects):
+        return f"""
+export default {{
+  async fetch(request, env) {{
+    const ms = new URL(request.url).searchParams.get("ms") || "0";
+    const jobs = [];
+    for (let i = 0; i < {objects}; i++) {{
+      jobs.push(env.DO.get(env.DO.idFromName("hot" + i)).fetch("http://do/inc?ms=" + ms));
+    }}
+    const results = await Promise.allSettled(jobs);
+    const out = [];
+    for (const r of results) {{
+      if (r.status === "fulfilled") {{
+        try {{ out.push(r.value.status + ":" + await r.value.text()); }}
+        catch (e) {{ out.push("ERR:" + e.message); }}
+      }} else {{
+        out.push("ERR:" + (r.reason && r.reason.message));
+      }}
+    }}
+    return Response.json(out);
+  }}
+}};
+"""
+
+    def test_move_actors_waits_for_an_in_flight_request(self):
+        root, nodes = self.cluster(3, stop_timeout_ms=300)
+        first, second, caller = nodes
+        source = self.write_source(root, "wait-counter.js", self.move_load_source())
+        caller_source = self.write_source(
+            root, "wait-caller.js", self.move_load_caller(1)
+        )
+        self.add(first, f"do Counter wait-ns tenant/Wait {source}")
+        self.add(second, f"do Counter wait-ns tenant/Wait {source}")
+        self.add(
+            caller,
+            f"dobind tenant/WaitCaller {caller_source} DO tenant/Wait Counter {first.address}",
+        )
+        status, body = request(caller.port, "WaitCaller")
+        self.assertEqual((status, json.loads(body)), (200, ["200:ok:1"]))
+        result = {}
+
+        def hold():
+            result["answer"] = request(
+                caller.port, "WaitCaller", "/?ms=2000", timeout=15
+            )
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        time.sleep(0.5)
+        started = time.time()
+        answer = first.admin_call(f"move tenant/Wait 1.0 {second.address}", timeout=20)
+        elapsed = time.time() - started
+        thread.join(timeout=15)
+        self.assertEqual(answer, "moved 1")
+        # The request already accepted on the old leader finished and committed before the
+        # object moved, rather than failing or racing the transfer.
+        self.assertGreater(elapsed, 1.0)
+        status, body = result.get("answer", (None, "[]"))
+        self.assertEqual((status, json.loads(body)), (200, ["200:ok:2"]))
+        status, body = request(caller.port, "WaitCaller")
+        self.assertEqual((status, json.loads(body)), (200, ["200:ok:3"]))
+
+    def test_move_actors_moves_share_while_requests_are_in_flight(self):
+        root, nodes = self.cluster(3, stop_timeout_ms=300)
+        first, second, caller = nodes
+        source = self.write_source(root, "load-counter.js", self.move_load_source())
+        caller_source = self.write_source(
+            root, "load-caller.js", self.move_load_caller(80)
+        )
+        self.add(first, f"do Counter load-ns tenant/Load {source}")
+        self.add(second, f"do Counter load-ns tenant/Load {source}")
+        self.add(
+            caller,
+            f"dobind tenant/LoadCaller {caller_source} DO tenant/Load Counter {first.address}",
+        )
+        status, body = request(caller.port, "LoadCaller", timeout=30)
+        self.assertEqual(status, 200)
+        self.assertTrue(all(item == "200:ok:1" for item in json.loads(body)), body)
+        result = {}
+
+        def load():
+            result["answer"] = request(
+                caller.port, "LoadCaller", "/?ms=2000", timeout=30
+            )
+
+        thread = threading.Thread(target=load, daemon=True)
+        thread.start()
+        time.sleep(0.8)
+        started = time.time()
+        answer = first.admin_call(
+            f"move tenant/Load 0.5 {second.address}", timeout=30
+        )
+        elapsed = time.time() - started
+        thread.join(timeout=30)
+        self.assertEqual(answer, "moved 40")
+        self.assertGreater(elapsed, 1.0)
+        status, body = result.get("answer", (None, ""))
+        self.assertEqual(status, 200, body)
+        items = json.loads(body)
+        self.assertTrue(all(item == "200:ok:2" for item in items), items)
+
 
 if __name__ == "__main__":
     unittest.main()

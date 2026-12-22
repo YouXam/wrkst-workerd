@@ -577,13 +577,14 @@ impl ActorNamespace {
     fn handoffs(
         &self,
         in_flight: Instant,
-        slots: &Rc<tokio::sync::Semaphore>,
+        slots: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Vec<(Heat, LocalBoxFuture<'static, ()>)> {
         let actors = self.actors.borrow();
         let handoffs = actors.values().map(|c| {
             *c.handoff.borrow_mut() = Some(watch::channel(false).0);
             let ns = Weak::clone(&self.this);
-            let handoff = Rc::clone(c).hand_off(ns, in_flight, Rc::clone(slots), None);
+            let handoff =
+                Rc::clone(c).hand_off(ns, Some(in_flight), std::sync::Arc::clone(slots), None);
             (c.heat.get(), handoff.map(|_| ()).boxed_local())
         });
         handoffs.collect()
@@ -605,8 +606,7 @@ impl ActorNamespace {
         &self,
         keys: &[String],
         target: &str,
-        in_flight: Instant,
-        slots: &Rc<tokio::sync::Semaphore>,
+        slots: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Vec<LocalBoxFuture<'static, bool>> {
         let actors = self.actors.borrow();
         let mut handoffs = Vec::new();
@@ -619,11 +619,18 @@ impl ActorNamespace {
             }
             *container.handoff.borrow_mut() = Some(watch::channel(false).0);
             let ns = Weak::clone(&self.this);
-            handoffs.push(
-                Rc::clone(container)
-                    .hand_off(ns, in_flight, Rc::clone(slots), Some(target.to_owned()))
-                    .boxed_local(),
+            let container = Rc::clone(container);
+            let slots = std::sync::Arc::clone(slots);
+            let target = target.to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.factory.spawn_detached(
+                async move {
+                    let moved = container.hand_off(ns, None, slots, Some(target)).await;
+                    let _ = tx.send(moved);
+                }
+                .boxed_local(),
             );
+            handoffs.push(async move { rx.await.unwrap_or(false) }.boxed_local());
         }
         handoffs
     }
@@ -1900,21 +1907,21 @@ impl ActorContainer {
     async fn hand_off(
         self: Rc<Self>,
         ns: Weak<ActorNamespace>,
-        in_flight: Instant,
-        slots: Rc<tokio::sync::Semaphore>,
+        in_flight: Option<Instant>,
+        slots: std::sync::Arc<tokio::sync::Semaphore>,
         target: Option<String>,
     ) -> bool {
         // The object's WebSockets close with 1001 now, not when the in-flight deadline aborts
         // the actor.
         self.close_websockets_for_handoff();
         // However the handoff ends, the requests waiting for it go on.
-        let _done = HandedOff(&self);
-        while self.tree_active() && Instant::now() < in_flight {
-            tokio::time::sleep(HANDOFF_POLL).await;
-        }
+        let done = HandedOff(Rc::clone(&self));
         let Some(ns) = ns.upgrade() else {
             return false;
         };
+        while self.tree_active() && in_flight.is_none_or(|in_flight| Instant::now() < in_flight) {
+            tokio::time::sleep(HANDOFF_POLL).await;
+        }
         // A targeted move takes the object's alarm with it: the target schedules and indexes it
         // durably before this instance stops serving the object, and keeps it if the target
         // cannot. The source clears its own only once the move succeeded.
@@ -1958,7 +1965,7 @@ impl ActorContainer {
         let later = moved(&format!("{}: this node is draining", self.key));
         let led = self.stop(self.cancelled(), Some(later));
         ns.remove_container(&self);
-        let Ok(_slot) = slots.acquire().await else {
+        let Ok(slot) = std::sync::Arc::clone(&slots).acquire_owned().await else {
             return false;
         };
         let unique_key = ns.unique_key().unwrap_or_default();
@@ -1972,22 +1979,35 @@ impl ActorContainer {
         let Some(led) = led else {
             return false;
         };
-        let moved = match target {
-            Some(target) => led.hand_off_to(target).await,
-            None => led.hand_off().await,
-        };
-        if moved {
-            ns.clear_storage(&self.key);
-            if alarm.is_some() {
-                if let (Some(node), Some(unique_key)) = (ns.cluster(), ns.unique_key())
-                    && let Err(e) = node.cluster.clear_alarm(&unique_key, &self.key).await
-                {
-                    tracing::warn!("cluster: clearing {key}'s alarm entry: {e}", key = self.key);
+        // Once the object stopped, the transfer must finish even if the handoff that started
+        // it is cancelled (a move's caller goes away, or a drain reaches its deadline).
+        let key = self.key.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let factory = Rc::clone(&ns.factory);
+        factory.spawn_detached(
+            async move {
+                let _done = done;
+                let _slot = slot;
+                let moved = match target {
+                    Some(target) => led.hand_off_to(target).await,
+                    None => led.hand_off().await,
+                };
+                if moved {
+                    ns.clear_storage(&key);
+                    if alarm.is_some() {
+                        if let (Some(node), Some(unique_key)) = (ns.cluster(), ns.unique_key())
+                            && let Err(e) = node.cluster.clear_alarm(&unique_key, &key).await
+                        {
+                            tracing::warn!("cluster: clearing {key}'s alarm entry: {e}");
+                        }
+                        ns.delete_alarm(&key);
+                    }
                 }
-                ns.delete_alarm(&self.key);
+                let _ = tx.send(moved);
             }
-        }
-        moved
+            .boxed_local(),
+        );
+        rx.await.unwrap_or(false)
     }
 
     /// Resets the actor's SQLite database while its connection is open, ahead of an abort that
@@ -2263,9 +2283,9 @@ impl Drop for CountedCause {
 }
 
 /// Wakes the requests waiting for a handoff once it ends.
-struct HandedOff<'a>(&'a ActorContainer);
+struct HandedOff(Rc<ActorContainer>);
 
-impl Drop for HandedOff<'_> {
+impl Drop for HandedOff {
     fn drop(&mut self) {
         if let Some(done) = &*self.0.handoff.borrow() {
             done.send_replace(true);
@@ -2650,7 +2670,7 @@ impl Channel for ActorChannel {
 /// so that its objects are peers' before the worker goes, rather than after this instance's lease
 /// expires.
 pub async fn hand_off_all(namespaces: &[Rc<ActorNamespace>], deadlines: Deadlines) -> bool {
-    let slots = Rc::new(tokio::sync::Semaphore::new(HANDOFFS_AT_ONCE));
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(HANDOFFS_AT_ONCE));
     let mut handoffs: Vec<_> = namespaces
         .iter()
         .flat_map(|ns| ns.handoffs(deadlines.in_flight, &slots))

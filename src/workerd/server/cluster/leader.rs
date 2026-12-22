@@ -62,6 +62,9 @@ struct Slot {
     acked: tokio::sync::watch::Sender<(Epoch, Sequence)>,
     /// Whether a commit is uploading on behalf of the others.
     pushing: Cell<bool>,
+    /// Commits running on this slot, which an eviction waits out before releasing the object.
+    commits: Cell<usize>,
+    idle: tokio::sync::Notify,
 }
 
 impl Slot {
@@ -72,6 +75,8 @@ impl Slot {
             capture: RefCell::new(capture),
             acked: tokio::sync::watch::Sender::new(acked),
             pushing: Cell::new(false),
+            commits: Cell::new(0),
+            idle: tokio::sync::Notify::new(),
         })
     }
 
@@ -99,6 +104,26 @@ impl Drop for Pushing<'_> {
     fn drop(&mut self) {
         self.0.pushing.set(false);
         self.0.acked.send_modify(|_| {});
+    }
+}
+
+/// A commit in flight on a slot; an eviction waits until none is.
+struct Committing<'a>(&'a Slot);
+
+impl<'a> Committing<'a> {
+    fn new(slot: &'a Slot) -> Self {
+        slot.commits.set(slot.commits.get() + 1);
+        Self(slot)
+    }
+}
+
+impl Drop for Committing<'_> {
+    fn drop(&mut self) {
+        let commits = self.0.commits.get() - 1;
+        self.0.commits.set(commits);
+        if commits == 0 {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 
@@ -359,6 +384,7 @@ impl Leaders {
     /// so a hot object pays an upload per group, not per transaction.
     pub async fn commit(&self, leadership: &Leadership, ns: &str, actor: &str) -> Result<()> {
         let slot = self.slot(ns, actor)?;
+        let _committing = Committing::new(&slot);
         let target = {
             let guard = slot.object.lock().await;
             let target = slot.capture.borrow().last()?;
@@ -588,6 +614,11 @@ impl Leaders {
         let Some(slot) = self.retiring.borrow().get(&key).cloned() else {
             return;
         };
+        // A commit still running holds this slot and checks the leader record after uploading;
+        // let it finish before the object's leadership moves on.
+        while slot.commits.get() > 0 {
+            slot.idle.notified().await;
+        }
         self.tier_one(&slot).await;
         // Still retiring: no takeover here cleared its files meanwhile.
         let current = self.retiring.borrow().get(&key).cloned();
