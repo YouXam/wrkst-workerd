@@ -24,6 +24,10 @@
 //! A call that reads before it writes (a guarded write, a delete, a part)
 //! holds `lock` meanwhile, so it is atomic across processes. A read that
 //! finds a blob gone, its object rewritten meanwhile, reads the object again.
+//! Metadata lives in a key tree: `tree/<encoded key segment>/.../m`, one directory per key
+//! component, so a prefix listing descends to that prefix's subtree. Long segments are
+//! encoded with a hash and a bounded prefix, since a path component has a length limit.
+//!
 //! Disk I/O runs on the blocking pool, so a large write or read does not hold
 //! the event loop; a body is copied a block at a time rather than through
 //! memory, and calls of this process serialize on a mutex beside the file
@@ -103,6 +107,25 @@ const BLOCK: usize = 64 << 10;
 /// The blocks a body stream reads before its reader takes one.
 const AHEAD: usize = 4;
 
+/// Whether a key tree directory named `name` could hold a segment starting with `prefix`.
+fn segment_may_start_with(name: &str, prefix: &str) -> bool {
+    if name == "x" {
+        return prefix.is_empty();
+    }
+    if let Some(rest) = name.strip_prefix('z') {
+        let Some((hex_prefix, _)) = rest.split_once('_') else {
+            return false;
+        };
+        let Some(bytes) = super::unhex(hex_prefix) else {
+            return false;
+        };
+        return bytes.starts_with(prefix.as_bytes()) || prefix.as_bytes().starts_with(&bytes);
+    }
+    super::unhex(name)
+        .map(|bytes| bytes.starts_with(prefix.as_bytes()))
+        .unwrap_or(false)
+}
+
 #[derive(Clone)]
 pub struct Local {
     root: PathBuf,
@@ -123,6 +146,8 @@ pub struct TestHook {
     /// How many file and directory syncs a write did.
     pub dir_syncs: AtomicUsize,
     pub file_syncs: AtomicUsize,
+    /// Metadata files read while listing.
+    pub listing_meta_reads: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -140,6 +165,11 @@ impl TestHook {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
+
+#[cfg(test)]
+type OpenHook = Arc<TestHook>;
+#[cfg(not(test))]
+type OpenHook = ();
 
 struct LocalLock {
     /// Serializes calls of this process: a `flock` is held on the open file
@@ -226,7 +256,20 @@ impl Upload {
 impl Local {
     /// The store in the directory `root`, made if missing.
     pub fn open(root: &Path, min_part: u64) -> Result<Self> {
-        for dir in ["objects", "uploads", "blobs", "tmp"] {
+        #[cfg(test)]
+        let hook = Arc::new(TestHook::default());
+        #[cfg(not(test))]
+        let hook = ();
+        Self::open_impl(root, min_part, hook)
+    }
+
+    #[cfg(test)]
+    fn open_with_hook(root: &Path, min_part: u64, hook: Arc<TestHook>) -> Result<Self> {
+        Self::open_impl(root, min_part, hook)
+    }
+
+    fn open_impl(root: &Path, min_part: u64, hook: OpenHook) -> Result<Self> {
+        for dir in ["objects", "tree", "uploads", "blobs", "tmp"] {
             std::fs::create_dir_all(root.join(dir))?;
         }
         let store = Self {
@@ -237,9 +280,12 @@ impl Local {
                 file: std::fs::File::create(root.join("lock"))?,
             }),
             #[cfg(test)]
-            hook: Arc::new(TestHook::default()),
+            hook,
         };
+        #[cfg(not(test))]
+        let _ = hook;
         store.sweep()?;
+        store.locked(|| store.migrate())?;
         Ok(store)
     }
 
@@ -286,7 +332,7 @@ impl Local {
 
     /// The object `key`, as its file holds it now.
     fn meta(&self, key: &str) -> Result<Option<Meta>> {
-        let json = match std::fs::read(self.path("objects", &Self::object_file(key))) {
+        let json = match std::fs::read(self.meta_path(key)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             json => json?,
         };
@@ -294,23 +340,216 @@ impl Local {
         Ok(meta.as_ref().and_then(Meta::of).filter(|m| m.key == key))
     }
 
-    /// Every object, by key.
-    fn index(&self) -> Result<BTreeMap<String, Meta>> {
+    /// A segment name of a key path component: filesystem-safe and unique. Short segments are
+    /// hex-encoded; longer ones keep a hex prefix of their bytes and a digest, so a path
+    /// component stays within the filesystem's name limit.
+    fn segment_name(segment: &str) -> String {
+        if segment.is_empty() {
+            return "x".to_owned();
+        }
+        let bytes = segment.as_bytes();
+        const PREFIX: usize = 80;
+        if bytes.len() <= PREFIX {
+            return hex(bytes);
+        }
+        format!("z{}_{}", hex(&bytes[..PREFIX]), hex(&md5(bytes)))
+    }
+
+    /// The segments of `key` (split on `/`), each encoded.
+    fn segments(key: &str) -> Vec<String> {
+        key.split('/').map(Self::segment_name).collect()
+    }
+
+    /// The directory holding `key`'s metadata in the key tree.
+    fn key_dir(&self, key: &str) -> PathBuf {
+        let mut dir = self.root.join("tree");
+        for segment in Self::segments(key) {
+            dir.push(segment);
+        }
+        dir
+    }
+
+    /// `key`'s metadata file.
+    fn meta_path(&self, key: &str) -> PathBuf {
+        self.key_dir(key).join("m")
+    }
+
+    /// Every object under `prefix`, by key, reading metadata only for keys that match: the
+    /// tree splits keys at `/`, so a listing descends to the prefix's directory and walks only
+    /// that subtree, and reads a metadata file only for the keys it yields.
+    fn index(&self, prefix: &str) -> Result<BTreeMap<String, Meta>> {
         let mut index = BTreeMap::new();
-        for file in std::fs::read_dir(self.root.join("objects"))? {
-            // A file gone since the listing is an object deleted meanwhile.
-            let Ok(json) = std::fs::read(file?.path()) else {
-                continue;
-            };
+        let (dir_part, name_prefix, complete) = match prefix.rfind('/') {
+            Some(at) => (&prefix[..at], &prefix[at + 1..], true),
+            None => ("", prefix, false),
+        };
+        let mut dir = self.root.join("tree");
+        let mut read_meta = |path: &Path| -> Result<()> {
+            #[cfg(test)]
+            self.hook.listing_meta_reads.fetch_add(1, Ordering::Relaxed);
+            let json = std::fs::read(path.join("m"))?;
             if let Some(meta) = serde_json::from_slice(&json)
                 .ok()
                 .as_ref()
                 .and_then(Meta::of)
+                && meta.key.starts_with(prefix)
             {
                 index.insert(meta.key.clone(), meta);
             }
+            Ok(())
+        };
+        if complete {
+            // Every segment is whole: descend to its directory, and all keys below match.
+            for segment in Self::segments(dir_part) {
+                dir.push(segment);
+            }
+            if !dir.is_dir() {
+                return Ok(index);
+            }
+            self.walk(&dir, &mut read_meta)?;
+        } else {
+            // A first-segment prefix: only segments that may start with it match.
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(index),
+                Err(e) => return Err(e.into()),
+            };
+            let mut matching = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if segment_may_start_with(&name, name_prefix) {
+                    matching.push(entry.path());
+                }
+            }
+            for path in matching {
+                self.walk(&path, &mut read_meta)?;
+            }
         }
         Ok(index)
+    }
+
+    /// Walks the key subtree at `dir`, calling `f` for each directory holding an object (`m`).
+    fn walk(&self, dir: &Path, f: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut children = Vec::new();
+        let mut has_meta = false;
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() == "m" {
+                has_meta = true;
+            } else if entry.path().is_dir() {
+                children.push(entry.path());
+            }
+        }
+        if has_meta {
+            f(dir)?;
+        }
+        for child in children {
+            self.walk(&child, f)?;
+        }
+        Ok(())
+    }
+
+    /// Moves objects in the old flat layout (`objects/<md5>`) into the key tree, once, on open.
+    /// The caller holds the store lock, so no commit or conditional write interleaves with the
+    /// migration. Each moved metadata file is synced before its rename and its tree directory is
+    /// synced after, before the flat source directory is synced at the end; a crash resumes the
+    /// remaining files, and a copy already in the tree is kept (it is the same or a newer
+    /// version, written after the flat copy was left behind).
+    fn migrate(&self) -> Result<()> {
+        let objects = self.root.join("objects");
+        let entries = match std::fs::read_dir(&objects) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut moves = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let json = match std::fs::read(entry.path()) {
+                Ok(json) => json,
+                Err(_) => continue,
+            };
+            let Some(meta) = serde_json::from_slice(&json)
+                .ok()
+                .as_ref()
+                .and_then(Meta::of)
+            else {
+                continue;
+            };
+            moves.push((entry.path(), meta.key));
+        }
+        moves.sort_by(|a, b| a.1.cmp(&b.1));
+        for (from, key) in moves {
+            let target = self.meta_path(&key);
+            let parent = target.parent().ok_or_else(|| {
+                Error::Io(std::io::Error::other(format!("no parent for key {key}")))
+            })?;
+            if target.exists() {
+                self.step(&format!("migrate:discard:{key}"))?;
+                if let Err(e) = std::fs::remove_file(&from)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+                continue;
+            }
+            self.ensure_tree_dir_durable(parent)?;
+            let source = std::fs::File::open(&from)?;
+            #[cfg(test)]
+            self.hook.file_syncs.fetch_add(1, Ordering::Relaxed);
+            self.step(&format!("migrate:sync-file:{key}"))?;
+            source.sync_all()?;
+            self.step(&format!("migrate:before-rename:{key}"))?;
+            std::fs::rename(&from, &target)?;
+            self.step(&format!("migrate:renamed:{key}"))?;
+            self.sync_path_dir(parent, &format!("tree-migrate/{key}"))?;
+            self.step(&format!("migrate:published:{key}"))?;
+        }
+        self.sync_dir("objects")?;
+        Ok(())
+    }
+
+    /// Creates `dir` in the key tree if missing, and syncs the directory entries of the tree
+    /// chain down to it so the new directories are durable before files are renamed into them.
+    fn ensure_tree_dir_durable(&self, dir: &Path) -> Result<()> {
+        let existed = dir.exists();
+        std::fs::create_dir_all(dir)?;
+        if existed {
+            return Ok(());
+        }
+        let tree = self.root.join("tree");
+        let rel = dir.strip_prefix(&tree).map_err(|e| {
+            Error::Io(std::io::Error::other(format!(
+                "{} is not in the key tree: {e}",
+                dir.display()
+            )))
+        })?;
+        let mut current = tree;
+        self.sync_path_dir(
+            &current,
+            &current
+                .strip_prefix(&self.root)
+                .unwrap_or(&current)
+                .to_string_lossy(),
+        )?;
+        for component in rel.components() {
+            current.push(component);
+            self.sync_path_dir(
+                &current,
+                &current
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&current)
+                    .to_string_lossy(),
+            )?;
+        }
+        Ok(())
     }
 
     fn path(&self, dir: &str, name: &str) -> PathBuf {
@@ -346,13 +585,17 @@ impl Local {
 
     /// Syncs directory `dir`'s entries.
     fn sync_dir(&self, dir: &str) -> Result<()> {
+        self.sync_path_dir(&self.root.join(dir), dir)
+    }
+
+    fn sync_path_dir(&self, path: &Path, label: &str) -> Result<()> {
         #[cfg(test)]
         self.hook.dir_syncs.fetch_add(1, Ordering::Relaxed);
-        self.step(&format!("sync-dir:{dir}"))?;
+        self.step(&format!("sync-dir:{label}"))?;
         #[cfg(unix)]
-        std::fs::File::open(self.root.join(dir))?.sync_all()?;
+        std::fs::File::open(path)?.sync_all()?;
         #[cfg(not(unix))]
-        let _ = dir;
+        let _ = (path, label);
         Ok(())
     }
 
@@ -360,6 +603,12 @@ impl Local {
     /// renamed into place and the directory is synced after, so a reader (or a crash) sees the
     /// whole old file or the whole new one, never a partial or a vanished one.
     fn save(&self, dir: &str, name: &str, body: &[u8]) -> Result<()> {
+        self.save_in(&self.root.join(dir), name, dir, body)
+    }
+
+    /// `save` into the directory `dir` itself (which must exist), its commit steps recorded
+    /// under `label`.
+    fn save_in(&self, dir: &Path, name: &str, label: &str, body: &[u8]) -> Result<()> {
         let temp = self.path("tmp", &random());
         {
             let mut file = std::fs::File::create(&temp)?;
@@ -368,14 +617,14 @@ impl Local {
         }
         #[cfg(test)]
         self.hook.file_syncs.fetch_add(1, Ordering::Relaxed);
-        self.step(&format!("before-publish:{dir}"))?;
-        std::fs::rename(&temp, self.path(dir, name))?;
+        self.step(&format!("before-publish:{label}"))?;
+        std::fs::rename(&temp, dir.join(name))?;
         #[cfg(test)]
         self.hook.dir_syncs.fetch_add(1, Ordering::Relaxed);
-        self.step(&format!("sync-dir:{dir}"))?;
+        self.step(&format!("sync-dir:{label}"))?;
         #[cfg(unix)]
-        std::fs::File::open(self.root.join(dir))?.sync_all()?;
-        self.step(&format!("published:{dir}/{name}"))?;
+        std::fs::File::open(dir)?.sync_all()?;
+        self.step(&format!("published:{label}/{name}"))?;
         Ok(())
     }
 
@@ -439,10 +688,6 @@ impl Local {
         }
     }
 
-    fn object_file(key: &str) -> String {
-        hex(&md5(key.as_bytes()))
-    }
-
     /// Writes `blobs` at `key` if `guard` holds; otherwise drops them. The
     /// caller holds the lock.
     fn commit(
@@ -470,7 +715,9 @@ impl Local {
             blobs,
         };
         let json = meta.to_json().to_string();
-        self.save("objects", &Self::object_file(key), json.as_bytes())?;
+        let dir = self.key_dir(key);
+        std::fs::create_dir_all(&dir)?;
+        self.save_in(&dir, "m", "objects", json.as_bytes())?;
         if let Some(old) = current {
             self.drop_blobs(&old.blobs);
         }
@@ -573,7 +820,7 @@ impl Local {
         token: Option<&str>,
     ) -> Result<Page> {
         let after = start_after.max(token).unwrap_or("");
-        let index = self.index()?;
+        let index = self.index(prefix)?;
         let from = if after >= prefix && !after.is_empty() {
             Bound::Excluded(after)
         } else {
@@ -747,7 +994,14 @@ impl Store for Local {
         blocking(move || {
             me.locked(|| {
                 if let Some(meta) = me.meta(&key)? {
-                    std::fs::remove_file(me.path("objects", &Self::object_file(&key)))?;
+                    let path = me.meta_path(&key);
+                    let dir = me.key_dir(&key);
+                    std::fs::remove_file(&path)?;
+                    let _ = std::fs::remove_dir(&dir);
+                    #[cfg(test)]
+                    {
+                        let _ = me.step("delete:objects");
+                    }
                     me.drop_blobs(&meta.blobs);
                 }
                 Ok(())

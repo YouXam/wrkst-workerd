@@ -731,11 +731,23 @@ class FakeS3 {
 // (src/workerd/server/cluster/local.rs) the `bucket` service uses on a `localDisk`. Its layout,
 // which the checks below read and write:
 //
-//   objects/<md5 of key>: the object's key, size, ETag, version and blobs, as JSON
+//   tree/<hex of each key segment>/.../m: the object's key, size, ETag, version and blobs, as
+//     JSON, in a directory tree over the key's path segments
 //   blobs/<id>: an object's bytes, never rewritten
 //
 // The keys are under `v1/`, the cluster layout's version, as the fake S3's are under
 // `cluster/v1/`.
+function treePath(dir, key) {
+  const segments = key
+    .split('/')
+    .map((segment) =>
+      segment === ''
+        ? 'x'
+        : Buffer.from(segment, 'utf8').toString('hex')
+    );
+  return join(dir, 'tree', ...segments, 'm');
+}
+
 class FileBucket {
   #dir;
 
@@ -797,14 +809,15 @@ class FileBucket {
       metadata: [],
       blobs: [[id, bytes.length]],
     };
-    await mkdir(join(this.#dir, 'objects'), { recursive: true });
-    await writeFile(join(this.#dir, 'objects', md5(`v1/${key}`)), JSON.stringify(object));
+    const path = treePath(this.#dir, `v1/${key}`);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(object));
   }
 
   async delete(key) {
     const object = await this.#meta(`v1/${key}`);
     if (object === null) return;
-    await rm(join(this.#dir, 'objects', md5(`v1/${key}`)));
+    await rm(treePath(this.#dir, `v1/${key}`));
     for (const [id] of object.blobs) await rm(join(this.#dir, 'blobs', id));
   }
 
@@ -824,26 +837,47 @@ class FileBucket {
 
   // Every object the store holds, as its JSON describes it.
   async #objects() {
-    let files;
+    const files = [];
+    const walk = async (dir) => {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) await walk(path);
+        else if (entry.name === 'm') files.push(path);
+      }
+    };
+    await walk(join(this.#dir, 'tree'));
+    // Old flat-layout objects, until the store migrates them on open.
     try {
-      files = await readdir(join(this.#dir, 'objects'));
-    } catch {
-      return [];
-    }
+      for (const name of await readdir(join(this.#dir, 'objects'))) {
+        files.push(join(this.#dir, 'objects', name));
+      }
+    } catch {}
     return Promise.all(
-      files.map(async (file) =>
-        JSON.parse(await readFile(join(this.#dir, 'objects', file), 'utf8'))
-      )
+      files.map(async (file) => JSON.parse(await readFile(file, 'utf8')))
     );
   }
 
   // The object at `key`, as the store's JSON describes it.
   async #meta(key) {
     try {
-      const json = await readFile(join(this.#dir, 'objects', md5(key)), 'utf8');
+      const json = await readFile(treePath(this.#dir, key), 'utf8');
       return JSON.parse(json);
     } catch {
-      return null;
+      try {
+        const json = await readFile(
+          join(this.#dir, 'objects', md5(key)),
+          'utf8'
+        );
+        return JSON.parse(json);
+      } catch {
+        return null;
+      }
     }
   }
 }

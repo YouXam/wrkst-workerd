@@ -21,6 +21,28 @@ fn local(dir: &Path, min_part: u64) -> Bucket {
     Bucket::new(Local::open(dir, min_part).unwrap(), "p")
 }
 
+/// Rewrites a store's key tree as the old flat `objects/<md5 of key>` layout.
+fn flatten_to_legacy(dir: &Path) {
+    let flat = dir.join("objects");
+    std::fs::create_dir_all(&flat).unwrap();
+    let mut stack = vec![dir.join("tree")];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().unwrap() == "m" {
+                let bytes = std::fs::read(&path).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let key = json["key"].as_str().unwrap();
+                std::fs::write(flat.join(hex(&md5(key.as_bytes()))), &bytes).unwrap();
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir.join("tree")).unwrap();
+    std::fs::create_dir_all(dir.join("tree")).unwrap();
+}
+
 #[test]
 fn keys_a_file_tree_cannot_hold_and_a_reopened_store() {
     block_on(async {
@@ -302,5 +324,252 @@ fn a_crash_while_publishing_metadata_keeps_the_previous_version_and_its_blob() {
         assert_eq!(bucket.get("k").await.unwrap().unwrap().0, b"three");
         assert!(std::fs::read_dir(dir.join("blobs")).unwrap().count() <= 2);
         let _ = (v1, hook);
+    });
+}
+
+#[test]
+fn narrow_lists_read_only_their_prefix() {
+    block_on(async {
+        let dir = dir();
+        let store = Local::open(&dir, MIN_PART).unwrap();
+        let hook = store.hook();
+        let bucket = Bucket::new(store, "p");
+        // Many unrelated objects in a different subtree.
+        for i in 0..300 {
+            bucket
+                .put(&format!("other/{i:04}"), b"x".to_vec(), &[])
+                .await
+                .unwrap();
+        }
+        for i in 0..4 {
+            bucket
+                .put(&format!("do/ns/a{i:02}/leader.json"), b"{}".to_vec(), &[])
+                .await
+                .unwrap();
+        }
+        hook.listing_meta_reads.store(0, Ordering::Relaxed);
+        let listed = bucket.list("do/ns/a01/").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(
+            hook.listing_meta_reads.load(Ordering::Relaxed) <= 2,
+            "read {} metadata files",
+            hook.listing_meta_reads.load(Ordering::Relaxed)
+        );
+        hook.listing_meta_reads.store(0, Ordering::Relaxed);
+        let listed = bucket.list("do/").await.unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(hook.listing_meta_reads.load(Ordering::Relaxed) <= 6);
+        // A single-object recovery reads its own metadata only.
+        hook.listing_meta_reads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            bucket
+                .get("do/ns/a01/leader.json")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            b"{}"
+        );
+        assert_eq!(hook.listing_meta_reads.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn long_key_segments_are_stored_and_listed() {
+    block_on(async {
+        let dir = dir();
+        let bucket = local(&dir, MIN_PART);
+        let long = format!("w/{}", "x".repeat(900));
+        bucket.put(&long, b"long".to_vec(), &[]).await.unwrap();
+        bucket.put("w/other", b"short".to_vec(), &[]).await.unwrap();
+        assert_eq!(
+            bucket.get(&long).await.unwrap().unwrap().0,
+            b"long".to_vec()
+        );
+        let listed: Vec<_> = bucket
+            .list("w/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(listed, vec!["w/other".to_owned(), long.clone()]);
+        bucket.delete(&long).await.unwrap();
+        assert!(bucket.get(&long).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn migration_syncs_file_before_rename_and_tree_dir_before_source_dir() {
+    block_on(async {
+        let dir = dir();
+        let keys = ["a/1", "a/2", "b/1"];
+        {
+            let bucket = local(&dir, MIN_PART);
+            for key in keys {
+                bucket.put(key, key.as_bytes().to_vec(), &[]).await.unwrap();
+            }
+        }
+        flatten_to_legacy(&dir);
+        let hook = Arc::new(TestHook::default());
+        let _store = Local::open_with_hook(&dir, MIN_PART, hook.clone()).unwrap();
+        let events = hook.events.lock().unwrap().clone();
+        let position = |event: &str| {
+            events
+                .iter()
+                .position(|e| e == event)
+                .unwrap_or_else(|| panic!("missing {event} in {events:?}"))
+        };
+        let key = "p/a/1";
+        let sync_file = position(&format!("migrate:sync-file:{key}"));
+        let before_rename = position(&format!("migrate:before-rename:{key}"));
+        let renamed = position(&format!("migrate:renamed:{key}"));
+        let tree_sync = position(&format!("sync-dir:tree-migrate/{key}"));
+        let published = position(&format!("migrate:published:{key}"));
+        let objects_sync = events
+            .iter()
+            .rposition(|e| e == "sync-dir:objects")
+            .unwrap();
+        assert!(
+            sync_file < before_rename
+                && before_rename < renamed
+                && renamed < tree_sync
+                && tree_sync < published
+                && published < objects_sync,
+            "{events:?}"
+        );
+        assert!(hook.file_syncs.load(Ordering::Relaxed) >= keys.len());
+        assert!(hook.dir_syncs.load(Ordering::Relaxed) > 0);
+    });
+}
+
+#[test]
+fn concurrent_opens_migrate_legacy_objects_safely() {
+    block_on(async {
+        let dir = dir();
+        let keys: Vec<String> = (0..80).map(|i| format!("nodes/{i:04}.json")).collect();
+        {
+            let bucket = local(&dir, MIN_PART);
+            for key in &keys {
+                bucket
+                    .put(key, format!("v-{key}").into_bytes(), &[])
+                    .await
+                    .unwrap();
+            }
+        }
+        flatten_to_legacy(&dir);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let (dir, barrier) = (dir.clone(), Arc::clone(&barrier));
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                Local::open(&dir, MIN_PART).map(|_| ())
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.join("objects")).unwrap().count(), 0);
+        let bucket = local(&dir, MIN_PART);
+        for key in &keys {
+            assert_eq!(
+                bucket.get(key).await.unwrap().unwrap().0,
+                format!("v-{key}").into_bytes()
+            );
+        }
+        let mut listed: Vec<_> = bucket
+            .list("nodes/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, keys);
+        assert_eq!(bucket.list("").await.unwrap().len(), keys.len());
+    });
+}
+
+#[test]
+fn crash_mid_migration_resumes_and_keeps_every_object() {
+    block_on(async {
+        let dir = dir();
+        let keys = ["a/1", "a/2", "b/1", "b/2"];
+        {
+            let bucket = local(&dir, MIN_PART);
+            for key in keys {
+                bucket
+                    .put(key, format!("v-{key}").into_bytes(), &[])
+                    .await
+                    .unwrap();
+            }
+        }
+        flatten_to_legacy(&dir);
+        let hook = Arc::new(TestHook::default());
+        hook.fail_at("migrate:renamed:");
+        assert!(Local::open_with_hook(&dir, MIN_PART, hook).is_err());
+        // The first object was renamed into the tree before the crash; the rest are still
+        // flat. Reopening finishes the migration without losing or duplicating any object.
+        let bucket = local(&dir, MIN_PART);
+        assert_eq!(std::fs::read_dir(dir.join("objects")).unwrap().count(), 0);
+        for key in keys {
+            assert_eq!(
+                bucket.get(key).await.unwrap().unwrap().0,
+                format!("v-{key}").into_bytes()
+            );
+        }
+        let mut listed: Vec<_> = bucket
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, keys.to_vec());
+    });
+}
+
+#[test]
+fn old_flat_objects_are_migrated_on_open() {
+    block_on(async {
+        let dir = dir();
+        let bucket = local(&dir, MIN_PART);
+        bucket.put("a/b", b"v".to_vec(), &[]).await.unwrap();
+        drop(bucket);
+        // Move the tree's metadata back to the old flat layout.
+        let flat = dir.join("objects");
+        std::fs::create_dir_all(&flat).unwrap();
+        let meta_name = Bucket::new(Local::open(&dir, MIN_PART).unwrap(), "p")
+            .get("a/b")
+            .await
+            .unwrap()
+            .map(|_| ());
+        let _ = meta_name;
+        // Find the tree file and copy it to the flat location.
+        let mut stack = vec![dir.join("tree")];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().unwrap() == "m" {
+                    std::fs::copy(&p, flat.join(hex(&md5(b"a/b")))).unwrap();
+                    std::fs::remove_dir_all(&dir.join("tree")).unwrap();
+                }
+            }
+        }
+        std::fs::create_dir_all(dir.join("tree")).unwrap();
+        let reopened = local(&dir, MIN_PART);
+        assert_eq!(reopened.get("a/b").await.unwrap().unwrap().0, b"v");
+        let keys: Vec<_> = reopened
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(keys, ["a/b"]);
     });
 }

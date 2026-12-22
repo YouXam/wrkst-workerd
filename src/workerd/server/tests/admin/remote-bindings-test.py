@@ -908,12 +908,25 @@ export default {{
 }};
 """
 
+    def bucket_meta_files(self, root):
+        bucket = os.path.join(root, "bucket")
+        paths = []
+        for dirpath, _, filenames in os.walk(os.path.join(bucket, "tree")):
+            if "m" in filenames:
+                paths.append(os.path.join(dirpath, "m"))
+        objects = os.path.join(bucket, "objects")
+        if os.path.isdir(objects):
+            for name in os.listdir(objects):
+                path = os.path.join(objects, name)
+                if os.path.isfile(path):
+                    paths.append(path)
+        return paths
+
     def bucket_keys(self, root):
         keys = []
-        objects = os.path.join(root, "bucket", "objects")
-        for name in os.listdir(objects):
+        for path in self.bucket_meta_files(root):
             try:
-                with open(os.path.join(objects, name)) as f:
+                with open(path) as f:
                     meta = json.load(f)
             except (OSError, json.JSONDecodeError):
                 continue
@@ -923,16 +936,22 @@ export default {{
         return keys
 
     def bucket_object(self, root, key):
-        import hashlib
-
-        name = hashlib.md5(key.encode()).hexdigest()
-        with open(os.path.join(root, "bucket", "objects", name)) as f:
-            meta = json.load(f)
-        blobs = meta.get("blobs") or []
-        if not blobs:
-            return b""
-        with open(os.path.join(root, "bucket", "blobs", blobs[0][0]), "rb") as f:
-            return f.read()
+        for path in self.bucket_meta_files(root):
+            try:
+                with open(path) as f:
+                    meta = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if meta.get("key") != key:
+                continue
+            blobs = meta.get("blobs") or []
+            if not blobs:
+                return b""
+            with open(
+                os.path.join(root, "bucket", "blobs", blobs[0][0]), "rb"
+            ) as blob:
+                return blob.read()
+        raise FileNotFoundError(key)
 
     def bucket_key_name(self, key):
         return key.removeprefix("v1/")
