@@ -111,7 +111,19 @@ pub struct ClusterNode {
     watched: Cell<bool>,
     /// How often the event loop counts its progress while it sleeps: once a lease round.
     beat: Duration,
+    /// Where remote bindings' requests for objects went, by `(namespace hash, actor key)`.
+    remote_routes: RefCell<HashMap<(String, String), RemoteRoute>>,
 }
+
+/// One remote binding's cached route: the node at `read_ms`.
+struct RemoteRoute {
+    node: String,
+    read_ms: u64,
+}
+
+/// How long a remote binding's cached route is used before the object's leader record is read
+/// again. A stale route costs a hop and is corrected by a `moved` answer or a failed connection.
+const REMOTE_ROUTE_REFRESH_MS: u64 = 5_000;
 
 /// When the phases of this instance's stop end (`cluster_logic::handoff::Budget`).
 #[derive(Clone, Copy)]
@@ -564,6 +576,7 @@ impl ClusterNode {
             caches: RefCell::default(),
             watched: Cell::new(false),
             beat: Duration::from_millis(timing.interval_ms),
+            remote_routes: RefCell::default(),
         }))
     }
 
@@ -813,7 +826,14 @@ impl ClusterNode {
             };
             // A channel per stub, so a stub stays with the instance it reached.
             let connection = RpcConnection {
-                client: ffi::rpc_client_debug_actor(&session.client, service, class, actor, true)?,
+                client: ffi::rpc_client_debug_actor(
+                    &session.client,
+                    service,
+                    class,
+                    actor,
+                    true,
+                    false,
+                )?,
                 down: Rc::clone(&session.down),
             };
             return Ok(Leader::Remote(Rc::new(connection), node));
@@ -934,6 +954,65 @@ async fn tunnel(cluster: &Cluster, node: &str, address: &str) -> std::io::Result
         return Err(std::io::Error::other(format!("refused: {status}")));
     }
     Ok(stream)
+}
+
+impl ClusterNode {
+    /// Where a request for `actor` of the namespace `unique_key` through a remote binding
+    /// should go: the node its leader record names while that node is live and advertises the
+    /// namespace, else the live holder the object hashes to, so unclaimed objects spread over
+    /// the holders; none when the listing has neither. Cached for `REMOTE_ROUTE_REFRESH_MS`
+    /// while the node stays advertised, and forgotten on a `moved` answer or a failed
+    /// connection.
+    pub async fn remote_route(&self, unique_key: &str, actor: &str) -> Option<(String, String)> {
+        let now = cluster::now_ms();
+        let hash = cluster::namespace_hash(unique_key);
+        let key = (hash.clone(), actor.to_owned());
+        if let Some(route) = self.remote_routes.borrow().get(&key)
+            && now.saturating_sub(route.read_ms) < REMOTE_ROUTE_REFRESH_MS
+            && self.cluster.advertises(&route.node, &hash, now)
+            && let Some(address) = self.cluster.address(&route.node, now)
+        {
+            return Some((route.node.clone(), address));
+        }
+        let leader = match self.cluster.leader_node(unique_key, actor).await {
+            Ok(Some(node)) if self.cluster.advertises(&node, &hash, now) => Some(node),
+            _ => None,
+        };
+        let Some(node) = leader.or_else(|| {
+            self.cluster
+                .holder_node(&hash, actor, self.cluster.node(), now)
+        }) else {
+            self.remote_routes.borrow_mut().remove(&key);
+            return None;
+        };
+        let address = self.cluster.address(&node, now)?;
+        self.remote_routes.borrow_mut().insert(
+            key,
+            RemoteRoute {
+                node: node.clone(),
+                read_ms: now,
+            },
+        );
+        Some((node, address))
+    }
+
+    /// Forgets a remote binding's cached route for `actor` if it named `node`.
+    pub fn forget_remote_route(&self, unique_key: &str, actor: &str, node: &str) {
+        let hash = cluster::namespace_hash(unique_key);
+        let mut routes = self.remote_routes.borrow_mut();
+        let key = (hash, actor.to_owned());
+        if routes.get(&key).is_some_and(|route| route.node == node) {
+            routes.remove(&key);
+        }
+    }
+
+    /// Forgets every cached remote route of the namespace `unique_key`.
+    pub fn forget_remote_namespace(&self, unique_key: &str) {
+        let hash = cluster::namespace_hash(unique_key);
+        self.remote_routes
+            .borrow_mut()
+            .retain(|(cached, _), _| *cached != hash);
+    }
 }
 
 /// A service on a peer (`ClusterNode::peer_service`).

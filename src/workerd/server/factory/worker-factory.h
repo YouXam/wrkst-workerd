@@ -531,7 +531,8 @@ kj::Own<RpcClient> rpc_client_debug_actor(const RpcClient& session,
     ::rust::Str service,
     ::rust::Str className,
     ::rust::Str actorId,
-    bool routed);
+    bool routed,
+    bool direct);
 kj::Own<RpcClient> rpc_client_debug_entrypoint(const RpcClient& session, ::rust::Str service);
 // A service entrypoint on a cluster peer, by `WorkerdDebugPort.getEntrypoint` over `session`, with
 // the entrypoint's props. Pipelined, and keeps the session alive, as `rpc_client_debug_actor`.

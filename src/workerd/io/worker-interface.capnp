@@ -1153,7 +1153,7 @@ interface WorkerdDebugPort {
   # `fromPersistentStub` is true when the caller's channel may be stored (a restored persistent
   # stub), so the target verifies it still allows persistent stubs, as `startEvent` does.
 
-  getActor @1 (service :Text, entrypoint :Text, actorId :Text, routed :Bool)
+  getActor @1 (service :Text, entrypoint :Text, actorId :Text, routed :Bool, direct :Bool)
               -> (actor :WorkerdBootstrap);
   # Get an actor (Durable Object) stub.
   # The actorId should be a hex string for Durable Objects or a plain string for ephemeral actors.
@@ -1161,6 +1161,9 @@ interface WorkerdDebugPort {
   # leader record named this instance), not binding to the actor through a target address: a
   # service this instance no longer has is then answered as moved, so the router drops its route
   # and retries.
+  # `direct` is true when a remote binding's request chose this instance from the actor's leader
+  # record (or as the holder it hashes to): an object this instance does not lead is answered as
+  # moved, rather than relayed, so the caller's route is corrected.
 
   describeActorNamespace @2 (service :Text, className :Text)
       -> (durable :Bool, uniqueKey :Text);

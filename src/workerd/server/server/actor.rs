@@ -491,17 +491,20 @@ impl ActorNamespace {
     /// The channel of the actor with `id`, started on first use. `persistent` is recorded on the
     /// channel: whether stubs to it may be stored.
     pub fn channel(&self, id: KjOwn<ActorIdHandle>, persistent: Persistent) -> Rc<dyn Channel> {
-        self.channel_for(id, persistent, false, None)
+        self.channel_for(id, persistent, false, None, false)
     }
 
     /// The channel of the actor with `id` for the debug port's request, or with `session` a
-    /// peer's, which counts the requests started on it.
+    /// peer's, which counts the requests started on it. `direct` is set for a request a remote
+    /// binding chose this instance for from the object's leader record (or as the holder it
+    /// hashes to): an object this instance does not lead is answered `moved` rather than relayed.
     pub fn peer_channel(
         &self,
         id: KjOwn<ActorIdHandle>,
         session: Option<Rc<Count>>,
+        direct: bool,
     ) -> Rc<dyn Channel> {
-        self.channel_for(id, false, true, session)
+        self.channel_for(id, false, true, session, direct)
     }
 
     fn channel_for(
@@ -510,6 +513,7 @@ impl ActorNamespace {
         persistent: Persistent,
         remote: bool,
         session: Option<Rc<Count>>,
+        direct: bool,
     ) -> Rc<dyn Channel> {
         if self.cluster().is_some() {
             return Rc::new(RoutedChannel {
@@ -518,6 +522,7 @@ impl ActorNamespace {
                 persistent,
                 remote,
                 session,
+                direct,
                 bound: Rc::default(),
             });
         }
@@ -965,6 +970,9 @@ struct RoutedChannel {
     remote: bool,
     /// The peer's session, which counts the requests started on it.
     session: Option<Rc<Count>>,
+    /// A remote binding's request, sent here because the object's leader record named this
+    /// instance (or as the holder it hashes to): not led here means `moved`, not a relay.
+    direct: bool,
     bound: Rc<RefCell<Option<Rc<Resolved>>>>,
 }
 
@@ -1003,6 +1011,10 @@ async fn resolve_by(
 }
 
 impl Channel for RoutedChannel {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one request through resolution, handoff and delivery"
+    )]
     fn start_request(
         &self,
         mut metadata: KjOwn<RequestMetadata>,
@@ -1028,6 +1040,7 @@ impl Channel for RoutedChannel {
             ffi::stamp_current_actor_cause(metadata.as_mut());
         }
         let cause = Cause::of_request(&metadata);
+        let direct = self.direct;
         let peer = remote && self.session.is_some();
         let counted = match namespace.cluster() {
             Some(node) if remote => Some(node.peer_request(self.session.as_ref())?),
@@ -1094,12 +1107,21 @@ impl Channel for RoutedChannel {
                 // handoff or a move: it answers the object itself or routes on.
                 ffi::request_metadata_set_forwarded_by(metadata.as_mut(), node.cluster.node());
             }
-            let hook = MovedHook {
-                namespace: Rc::downgrade(&namespace),
-                key,
-                bound,
-                tried: Rc::clone(&resolved),
-            };
+            if direct && matches!(&*resolved, Resolved::Remote(..)) {
+                // The caller chose this instance from the object's record, and it no longer
+                // leads the object: nothing ran, so it may find the new leader.
+                return Err(moved(&format!(
+                    "{}/{}: the object is not led here",
+                    namespace.unique_key().unwrap_or_default(),
+                    key
+                )));
+            }
+            // Checked again as it starts: resolving can take long.
+            if matches!(&*resolved, Resolved::Remote(..)) && passed(relay_by) {
+                return Err(handed_off(&key));
+            }
+            let hook =
+                MovedHook::local(Rc::downgrade(&namespace), key, bound, Rc::clone(&resolved));
             match &*resolved {
                 Resolved::Here(container) => match container.start_request(metadata) {
                     Ok(interface) => {
@@ -1113,8 +1135,6 @@ impl Channel for RoutedChannel {
                         Err(e)
                     }
                 },
-                // Checked again as it starts: resolving can take long.
-                Resolved::Remote(..) if passed(relay_by) => Err(handed_off(&hook.key)),
                 Resolved::Remote(connection, _) => Ok(ffi::worker_interface_watch_peer(
                     attach(connection.start_request(metadata), Rc::clone(connection)),
                     Box::new(hook),
@@ -1171,11 +1191,26 @@ impl Channel for RoutedChannel {
 /// The stub forgets that resolution, so that the stub's next request, or a retry of this one,
 /// resolves the object again. On a move the cluster also forgets its route there.
 pub struct MovedHook {
-    namespace: Weak<ActorNamespace>,
-    key: String,
-    bound: Rc<RefCell<Option<Rc<Resolved>>>>,
-    /// The resolution the request used.
-    tried: Rc<Resolved>,
+    reset: Reset,
+}
+
+/// What a moved or lost connection clears.
+enum Reset {
+    /// A routed namespace stub's resolution (`RoutedChannel::bound`).
+    Local {
+        namespace: Weak<ActorNamespace>,
+        key: String,
+        bound: Rc<RefCell<Option<Rc<Resolved>>>>,
+        /// The resolution the request used.
+        tried: Rc<Resolved>,
+    },
+    /// A remote binding's cached route to a node (`ClusterNode::remote_routes`).
+    Remote {
+        cluster: Weak<ClusterNode>,
+        unique_key: String,
+        actor: String,
+        node: String,
+    },
 }
 
 /// Clears a channel's resolution if it is still `tried`.
@@ -1187,19 +1222,78 @@ fn forget(bound: &RefCell<Option<Rc<Resolved>>>, tried: &Rc<Resolved>) {
 }
 
 impl MovedHook {
+    /// A routed namespace request's hook.
+    fn local(
+        namespace: Weak<ActorNamespace>,
+        key: String,
+        bound: Rc<RefCell<Option<Rc<Resolved>>>>,
+        tried: Rc<Resolved>,
+    ) -> Self {
+        Self {
+            reset: Reset::Local {
+                namespace,
+                key,
+                bound,
+                tried,
+            },
+        }
+    }
+
+    /// A remote binding request's hook: forgets the cached route when the node it was sent to
+    /// answers `moved`, or the connection to it is lost.
+    pub fn remote(
+        cluster: Weak<ClusterNode>,
+        unique_key: String,
+        actor: String,
+        node: String,
+    ) -> Self {
+        Self {
+            reset: Reset::Remote {
+                cluster,
+                unique_key,
+                actor,
+                node,
+            },
+        }
+    }
+
     pub fn moved(&self) {
         self.lost();
-        if let Resolved::Remote(_, node) = &*self.tried
-            && let Some(namespace) = self.namespace.upgrade()
-            && let (Some(cluster), Some(unique_key)) = (namespace.cluster(), namespace.unique_key())
-        {
-            cluster.cluster.forget_route(unique_key, &self.key, node);
+        match &self.reset {
+            Reset::Local {
+                namespace,
+                key,
+                tried,
+                ..
+            } => {
+                if let Resolved::Remote(_, node) = &**tried
+                    && let Some(namespace) = namespace.upgrade()
+                    && let (Some(cluster), Some(unique_key)) =
+                        (namespace.cluster(), namespace.unique_key())
+                {
+                    cluster.cluster.forget_route(unique_key, key, node);
+                }
+            }
+            // A remote hook forgets its cached route in `lost`, above.
+            Reset::Remote { .. } => {}
         }
     }
 
     /// The connection to the instance was lost.
     pub fn lost(&self) {
-        forget(&self.bound, &self.tried);
+        match &self.reset {
+            Reset::Local { bound, tried, .. } => forget(bound, tried),
+            Reset::Remote {
+                cluster,
+                unique_key,
+                actor,
+                node,
+            } => {
+                if let Some(cluster) = cluster.upgrade() {
+                    cluster.forget_remote_route(unique_key, actor, node);
+                }
+            }
+        }
     }
 }
 

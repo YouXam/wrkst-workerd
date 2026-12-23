@@ -24,6 +24,7 @@ use worker::PromisedInterface;
 
 use crate::Result;
 use crate::actor::ActorNamespace;
+use crate::actor::MovedHook;
 use crate::bindings::RemoteNamespaceConfig;
 use crate::bridge::ffi;
 use crate::channels::ActorIdHandle;
@@ -257,6 +258,10 @@ pub struct RemoteNamespace {
     /// The target namespace's description, once resolved (on first use for a binding's
     /// namespace). A binding's uniqueKey, once known, stays fixed across `repoint`.
     config: RefCell<Option<RemoteNamespaceConfig>>,
+    /// Whether requests route to each object's leader directly, skipping the bound member
+    /// (`RemoteActorChannel::start_request`). A binding's namespace does; channels restored from
+    /// a token keep the bound address.
+    direct_route: bool,
 }
 
 impl RemoteNamespace {
@@ -272,6 +277,7 @@ impl RemoteNamespace {
             server,
             target: RefCell::new(target),
             config: RefCell::new(config),
+            direct_route: false,
         })
     }
 
@@ -281,6 +287,7 @@ impl RemoteNamespace {
             server,
             target: RefCell::new(target),
             config: RefCell::new(None),
+            direct_route: true,
         })
     }
 
@@ -333,8 +340,17 @@ impl RemoteNamespace {
     /// namespace keeps its uniqueKey.
     pub fn repoint(&self, address: String, service: String) {
         let mut target = self.target.borrow_mut();
+        let changed = target.address != address || target.service != service;
         target.address = address;
         target.service = service;
+        drop(target);
+        if changed
+            && let Some(unique_key) = self.unique_key()
+            && let Some(cluster) = self.server.upgrade().and_then(|s| s.cluster().cloned())
+        {
+            // A route cached for the namespace may have come from the old target.
+            cluster.forget_remote_namespace(&unique_key);
+        }
     }
 
     pub fn target(&self) -> RemoteNamespaceTarget {
@@ -353,6 +369,7 @@ impl RemoteNamespace {
             target: self.target(),
             id,
             persistent,
+            direct_route: self.direct_route,
         })
     }
 
@@ -372,6 +389,7 @@ struct RemoteActorChannel {
     target: RemoteNamespaceTarget,
     id: KjOwn<ActorIdHandle>,
     persistent: Persistent,
+    direct_route: bool,
 }
 
 impl RemoteActorChannel {
@@ -404,6 +422,7 @@ impl Channel for RemoteActorChannel {
         ffi::stamp_current_actor_cause(metadata.as_mut());
         let target = self.target.clone();
         let actor_key = ffi::actor_id_key(&self.id);
+        let direct_route = self.direct_route;
         let server = Rc::downgrade(&server);
         Ok(PromisedInterface::new(async move {
             let server = server
@@ -413,23 +432,40 @@ impl Channel for RemoteActorChannel {
                 .cluster()
                 .cloned()
                 .ok_or_else(|| remote_target_unavailable("this instance is not in a cluster"))?;
-            let node = cluster
-                .node_for_address(&target.address)
-                .await
-                .ok_or_else(|| {
+            // A durable binding's object goes straight to the node its leader record names
+            // while that node advertises the namespace, or, for an object no live holder leads,
+            // to the holder it hashes to; the bound address is the fallback.
+            let direct = if direct_route {
+                match target.unique_key.as_deref() {
+                    Some(unique_key) => cluster.remote_route(unique_key, &actor_key).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let (node, address, direct) = if let Some((node, address)) = direct {
+                (node, address, true)
+            } else {
+                let address = target.address.clone();
+                let node = cluster.node_for_address(&address).await.ok_or_else(|| {
                     remote_target_unavailable(&format!(
-                        "no live cluster instance advertises {}",
-                        target.address
+                        "no live cluster instance advertises {address}"
                     ))
                 })?;
-            let connection = cluster
-                .connection(&node, &target.address)
-                .await
-                .map_err(|e| remote_target_unavailable(&format!("{}: {e}", target.address)))?;
+                (node, address, false)
+            };
+            let connection = cluster.connection(&node, &address).await.map_err(|e| {
+                if direct && let Some(unique_key) = target.unique_key.as_deref() {
+                    cluster.forget_remote_route(unique_key, &actor_key, &node);
+                }
+                remote_target_unavailable(&format!("{address}: {e}"))
+            })?;
             if connection.is_down() {
+                if direct && let Some(unique_key) = target.unique_key.as_deref() {
+                    cluster.forget_remote_route(unique_key, &actor_key, &node);
+                }
                 return Err(remote_target_unavailable(&format!(
-                    "the connection to {} was lost",
-                    target.address
+                    "the connection to {address} was lost"
                 )));
             }
             let client = Rc::new(ffi::rpc_client_debug_actor(
@@ -437,10 +473,26 @@ impl Channel for RemoteActorChannel {
                 &target.service,
                 &target.class_name,
                 &actor_key,
-                false,
+                direct,
+                direct,
             )?);
             let interface = ffi::rpc_client_start_request(&client, metadata);
-            Ok::<_, crate::Error>(crate::channels::attach(interface, client))
+            let interface = crate::channels::attach(interface, client);
+            let interface = if direct
+                && let (Some(unique_key), Some(cluster_node)) =
+                    (target.unique_key.clone(), server.cluster())
+            {
+                let hook = MovedHook::remote(
+                    Rc::downgrade(cluster_node),
+                    unique_key,
+                    actor_key.clone(),
+                    node,
+                );
+                ffi::worker_interface_watch_peer(interface, Box::new(hook))
+            } else {
+                interface
+            };
+            Ok::<_, crate::Error>(interface)
         })
         .into_kj())
     }

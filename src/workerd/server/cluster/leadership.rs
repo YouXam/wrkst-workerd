@@ -563,6 +563,16 @@ impl Leadership {
             },
         )
     }
+
+    /// The node the object's record names as its leader, without claiming or
+    /// routing: none when there is no record, or it names no leader.
+    pub async fn leader_node(&self, namespace: &str, actor: &str) -> Result<Option<String>> {
+        let Some((body, _)) = self.bucket.get(&leader_key(namespace, actor)).await? else {
+            return Ok(None);
+        };
+        let record: LeaderRecord = serde_json::from_slice(&body)?;
+        Ok((!record.node.is_empty()).then_some(record.node))
+    }
 }
 
 #[cfg(test)]

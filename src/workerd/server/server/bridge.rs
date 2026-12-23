@@ -914,6 +914,7 @@ pub mod ffi {
             class_name: &str,
             actor_id: &str,
             routed: bool,
+            direct: bool,
         ) -> Result<KjOwn<RpcClient>>;
         /// A service on a cluster peer, by `WorkerdDebugPort.getEntrypoint` over `session`: a
         /// worker's default entrypoint, or a service that is not a worker. Pipelined, and it
@@ -1380,6 +1381,7 @@ pub mod ffi {
             class_name: &str,
             actor_id: &str,
             routed: bool,
+            direct: bool,
         ) -> Result<Box<SubrequestChannel>>;
         /// A cluster peer's `getEntrypoint`: any service this instance has, a worker's entrypoint
         /// (the default without one) with `props` bound if given, or a clustered `cache` service;

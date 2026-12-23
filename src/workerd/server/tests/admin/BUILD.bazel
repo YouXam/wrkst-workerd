@@ -42,6 +42,21 @@ wd_py_test(
 )
 
 wd_py_test(
+    name = "remote-routing-test",
+    srcs = ["remote-routing-test.py"],
+    args = [
+        "$(location //src/workerd/server:workerd)",
+        "$(location :admin-cli)",
+    ],
+    data = [
+        ":admin-cli",
+        "//src/workerd/server:workerd",
+    ],
+    size = "large",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+wd_py_test(
     name = "dynamic-handoff-test",
     srcs = ["dynamic-handoff-test.py"],
     args = [

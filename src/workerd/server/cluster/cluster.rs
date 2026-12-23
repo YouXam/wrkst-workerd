@@ -236,6 +236,32 @@ impl Cluster {
         self.registry.holds(node, namespace, now_ms)
     }
 
+    /// Whether `node` is live and advertises `namespace` (its hash), draining
+    /// or not: a draining node still leads the objects it holds.
+    pub fn advertises(&self, node: &str, namespace: &str, now_ms: u64) -> bool {
+        self.registry.advertises(node, namespace, now_ms)
+    }
+
+    /// The holder of `namespace` that `object` hashes to, other than
+    /// `excluding`; none when there is none.
+    pub fn holder_node(
+        &self,
+        namespace: &str,
+        object: &str,
+        excluding: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        let holders = self.registry.holders(namespace, now_ms);
+        cluster_logic::handoff::successor(
+            object,
+            holders
+                .iter()
+                .map(String::as_str)
+                .filter(|node| *node != excluding),
+        )
+        .map(str::to_owned)
+    }
+
     /// The address of the holder of `namespace` that `object` hashes to,
     /// other than `excluding`; none when there is none.
     pub fn holder_address(
@@ -245,15 +271,14 @@ impl Cluster {
         excluding: &str,
         now_ms: u64,
     ) -> Option<String> {
-        let holders = self.registry.holders(namespace, now_ms);
-        let node = cluster_logic::handoff::successor(
-            object,
-            holders
-                .iter()
-                .map(String::as_str)
-                .filter(|node| *node != excluding),
-        )?;
-        self.registry.address(node)
+        let node = self.holder_node(namespace, object, excluding, now_ms)?;
+        self.registry.address(&node)
+    }
+
+    /// The node the object's leader record names, without claiming or routing:
+    /// none when there is no record, or it names no leader.
+    pub async fn leader_node(&self, namespace: &str, actor: &str) -> Result<Option<String>> {
+        self.leadership.leader_node(namespace, actor).await
     }
 
     /// Whether the live, non-draining instance at `address` advertises

@@ -2664,7 +2664,7 @@ impl ServerHandle {
     ) -> Result<Box<SubrequestChannel>> {
         let namespace = self.actor_namespace(service_name, class_name)?;
         Ok(SubrequestChannel::new(match namespace.unique_key() {
-            Some(_) => namespace.peer_channel(ffi::actor_id_from_hex(actor_id)?, None),
+            Some(_) => namespace.peer_channel(ffi::actor_id_from_hex(actor_id)?, None, false),
             None => namespace.channel_by_name(actor_id, false),
         }))
     }
@@ -2731,6 +2731,7 @@ impl ServerHandle {
         class_name: &str,
         actor_id: &str,
         routed: bool,
+        direct: bool,
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
         let Some(service) = server.graph().get(service_name) else {
@@ -2760,9 +2761,11 @@ impl ServerHandle {
         let session = Rc::clone(&session.requests);
         if namespace.unique_key().is_some() && namespace.cluster().is_some() {
             let id = ffi::actor_id_from_hex(actor_id)?;
-            return Ok(SubrequestChannel::new(
-                namespace.peer_channel(id, Some(session)),
-            ));
+            return Ok(SubrequestChannel::new(namespace.peer_channel(
+                id,
+                Some(session),
+                direct,
+            )));
         }
         let channel = match namespace.unique_key() {
             Some(_) => namespace.channel(ffi::actor_id_from_hex(actor_id)?, false),

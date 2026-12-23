@@ -1577,7 +1577,12 @@ export class Counter {
     return new Response("ok:" + (n + 1));
   }
 }
-export default { fetch() { return new Response("counter"); } };
+export default {
+  fetch(request, env) {
+    const id = new URL(request.url).searchParams.get("id") || "one";
+    return env.COUNTER.get(env.COUNTER.idFromName(id)).fetch(request);
+  }
+};
 """
 
     def move_load_caller(self, objects):
@@ -1621,7 +1626,12 @@ export class Counter extends DurableObject {
     return new Response(String(n));
   }
 }
-export default { fetch() { return new Response("counter"); } };
+export default {
+  fetch(request, env) {
+    const id = new URL(request.url).searchParams.get("id") || "one";
+    return env.COUNTER.get(env.COUNTER.idFromName(id)).fetch(request);
+  }
+};
 """,
         )
         caller_source = self.write_source(
@@ -1650,10 +1660,11 @@ export default {
             caller,
             f"dobind tenant/LoadCaller {caller_source} DO tenant/Load Counter {first.address}",
         )
-        # Every hot object starts on first and is already constructed.
-        status, body = request(caller.port, "LoadCaller", timeout=30)
-        self.assertEqual(status, 200, body)
-        self.assertEqual(json.loads(body), ["0"] * 16)
+        # Every hot object starts on first and is already constructed. Primed on first directly:
+        # the binding routes each object to its leader, and an unclaimed object spreads over the
+        # holders.
+        for i in range(16):
+            self.assertEqual(request(first.port, "Load", f"/?id=hot{i}"), (200, "0"))
 
         stop = threading.Event()
         batches = []
@@ -1738,8 +1749,10 @@ export default {
             caller,
             f"dobind tenant/WaitCaller {caller_source} DO tenant/Wait Counter {first.address}",
         )
+        # Primed on first directly, so `first` leads the object.
+        self.assertEqual(request(first.port, "Wait", "/?id=hot0"), (200, "ok:1"))
         status, body = request(caller.port, "WaitCaller")
-        self.assertEqual((status, json.loads(body)), (200, ["200:ok:1"]))
+        self.assertEqual((status, json.loads(body)), (200, ["200:ok:2"]))
         result = {}
 
         def hold():
@@ -1759,9 +1772,9 @@ export default {
         # object moved, rather than failing or racing the transfer.
         self.assertGreater(elapsed, 1.0)
         status, body = result.get("answer", (None, "[]"))
-        self.assertEqual((status, json.loads(body)), (200, ["200:ok:2"]))
-        status, body = request(caller.port, "WaitCaller")
         self.assertEqual((status, json.loads(body)), (200, ["200:ok:3"]))
+        status, body = request(caller.port, "WaitCaller")
+        self.assertEqual((status, json.loads(body)), (200, ["200:ok:4"]))
 
     def test_move_actors_moves_share_while_requests_are_in_flight(self):
         root, nodes = self.cluster(3, stop_timeout_ms=300)
@@ -1776,9 +1789,9 @@ export default {
             caller,
             f"dobind tenant/LoadCaller {caller_source} DO tenant/Load Counter {first.address}",
         )
-        status, body = request(caller.port, "LoadCaller", timeout=30)
-        self.assertEqual(status, 200)
-        self.assertTrue(all(item == "200:ok:1" for item in json.loads(body)), body)
+        # Primed on first directly, so `first` leads all 80 objects.
+        for i in range(80):
+            self.assertEqual(request(first.port, "Load", f"/?id=hot{i}"), (200, "ok:1"))
         result = {}
 
         def load():

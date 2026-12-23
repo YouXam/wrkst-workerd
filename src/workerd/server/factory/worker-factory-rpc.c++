@@ -623,7 +623,8 @@ class ClusterPeerPortImpl final: public rpc::WorkerdDebugPort::Server {
     auto params = context.getParams();
     auto target =
         subrequest_channel_into_kj(server->resolve_peer_actor(*session, toRust(params.getService()),
-            toRust(params.getEntrypoint()), toRust(params.getActorId()), params.getRouted()));
+            toRust(params.getEntrypoint()), toRust(params.getActorId()), params.getRouted(),
+            params.getDirect()));
     context.initResults(capnp::MessageSize{4, 1})
         .setActor(kj::heap<WorkerdBootstrapImpl>(kj::mv(target), httpOverCapnpFactory));
     return kj::READY_NOW;
@@ -788,7 +789,8 @@ kj::Own<RpcClient> rpc_client_debug_actor(const RpcClient& session,
     ::rust::Str service,
     ::rust::Str className,
     ::rust::Str actorId,
-    bool routed) {
+    bool routed,
+    bool direct) {
   auto& impl = session.getImpl();
   auto peer = impl.session->bootstrap.castAs<rpc::WorkerdDebugPort>();
   auto request = peer.getActorRequest();
@@ -796,6 +798,7 @@ kj::Own<RpcClient> rpc_client_debug_actor(const RpcClient& session,
   request.setEntrypoint(kj::str(className));
   request.setActorId(kj::str(actorId));
   request.setRouted(routed);
+  request.setDirect(direct);
   return kj::heap<RpcClient>(kj::heap<RpcClient::Impl>(
       impl.factory, kj::addRef(*impl.session), request.send().getActor()));
 }
