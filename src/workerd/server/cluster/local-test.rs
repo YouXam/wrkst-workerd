@@ -573,3 +573,106 @@ fn old_flat_objects_are_migrated_on_open() {
         assert_eq!(keys, ["a/b"]);
     });
 }
+
+#[test]
+fn calls_on_different_keys_do_not_wait_for_each_other() {
+    use std::sync::mpsc;
+    let dir = dir();
+    let store = Local::open(&dir, MIN_PART).unwrap();
+    // Two keys on different stripes.
+    let a = "a";
+    let b = (0..1000)
+        .map(|i| format!("b{i}"))
+        .find(|k| !std::ptr::eq(store.stripe(k), store.stripe(a)))
+        .unwrap();
+    let (inside_tx, inside_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let held = store.clone();
+    let holder = std::thread::spawn(move || {
+        held.locked_key(a, || {
+            inside_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+    });
+    inside_rx.recv().unwrap();
+    // A call on another key proceeds while `a` is held.
+    let other = store.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let b_owned = b.clone();
+    let caller = std::thread::spawn(move || {
+        other
+            .locked_key(&b_owned, || {
+                done_tx.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a call on another key waited for a held key");
+    caller.join().unwrap();
+    // A second call on `a` waits for the first.
+    let (same_tx, same_rx) = mpsc::channel();
+    let same = store.clone();
+    let waiter = std::thread::spawn(move || {
+        same.locked_key(a, || {
+            same_tx.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    assert!(
+        same_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "two calls on one key ran at once"
+    );
+    release_tx.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    same_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    waiter.join().unwrap();
+}
+
+#[test]
+fn open_time_work_excludes_keyed_calls() {
+    use std::sync::mpsc;
+    let dir = dir();
+    let store = Local::open(&dir, MIN_PART).unwrap();
+    let (inside_tx, inside_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let held = store.clone();
+    let holder = std::thread::spawn(move || {
+        held.locked_all(|| {
+            inside_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+    });
+    inside_rx.recv().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let caller = store.clone();
+    let waiter = std::thread::spawn(move || {
+        caller
+            .locked_key("k", || {
+                done_tx.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "a keyed call ran during open-time work"
+    );
+    release_tx.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    waiter.join().unwrap();
+}
+

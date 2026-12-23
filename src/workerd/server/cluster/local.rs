@@ -169,12 +169,63 @@ type OpenHook = Arc<TestHook>;
 #[cfg(not(test))]
 type OpenHook = ();
 
-struct LocalLock {
-    /// Serializes calls of this process: a `flock` is held on the open file
-    /// description, which the store's calls share.
+/// A lock a store's calls hold: a mutex of this process, since a `flock` is
+/// held on the open file description, which calls of this process share, and
+/// a file locked against other processes.
+struct LockFile {
     process: Mutex<()>,
-    /// Locked around each read-then-write, against other processes.
     file: std::fs::File,
+}
+
+impl LockFile {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            process: Mutex::new(()),
+            file,
+        }
+    }
+
+    fn acquire(&self) -> Result<Held<'_>> {
+        let process = self
+            .process
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.file.lock()?;
+        Ok(Held {
+            lock: self,
+            _process: process,
+        })
+    }
+
+    fn lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _held = self.acquire()?;
+        f()
+    }
+}
+
+/// A held lock; dropping it releases both parts.
+struct Held<'a> {
+    lock: &'a LockFile,
+    _process: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let _ = self.lock.file.unlock();
+    }
+}
+
+/// How many stripes the per-key locks are split into.
+const STRIPES: usize = 64;
+
+struct LocalLock {
+    /// Held around open-time work over the whole store (`sweep`, `migrate`),
+    /// which every keyed call also excludes: it takes all the stripes.
+    global: LockFile,
+    /// Held around each read-then-write of one key's objects and uploads,
+    /// against that key's other calls, in this process and others. Calls on
+    /// other keys run side by side.
+    stripes: Vec<LockFile>,
 }
 
 fn random() -> String {
@@ -274,25 +325,30 @@ impl Local {
         for dir in ["objects", "tree", "uploads", "blobs", "tmp"] {
             std::fs::create_dir_all(root.join(dir))?;
         }
+        let locks_dir = root.join("locks");
+        std::fs::create_dir_all(&locks_dir)?;
+        let stripes = (0..STRIPES)
+            .map(|i| std::fs::File::create(locks_dir.join(i.to_string())).map(LockFile::new))
+            .collect::<std::io::Result<Vec<_>>>()?;
         let store = Self {
             root: root.to_owned(),
             min_part,
             lock: Arc::new(LocalLock {
-                process: Mutex::new(()),
-                file: std::fs::File::create(root.join("lock"))?,
+                global: LockFile::new(std::fs::File::create(root.join("lock"))?),
+                stripes,
             }),
             #[cfg(test)]
             hook,
         };
         store.sweep()?;
-        store.locked(|| store.migrate())?;
+        store.locked_all(|| store.migrate())?;
         Ok(store)
     }
 
     /// Drops uploads no part has reached in `STALE`, and their parts, and
     /// files a write left in `tmp/`: a store has no lifecycle rule to.
     fn sweep(&self) -> Result<()> {
-        self.locked(|| {
+        self.locked_all(|| {
             for dir in ["uploads", "tmp"] {
                 // Another process may rename a file away mid-scan, and a
                 // future mtime is fresh, so skip what can't be aged.
@@ -315,19 +371,33 @@ impl Local {
         })
     }
 
-    /// `f`, with no other call's between its reads and its writes: of this
-    /// process (on the blocking pool, calls run side by side), or another
-    /// process's. `f` never awaits.
-    fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _process = self
-            .lock
-            .process
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.lock.file.lock()?;
-        let out = f();
-        self.lock.file.unlock()?;
-        out
+    /// `key`'s stripe.
+    fn stripe(&self, key: &str) -> &LockFile {
+        let digest = md5(key.as_bytes());
+        let index = usize::from(u16::from_le_bytes([digest[0], digest[1]]));
+        &self.lock.stripes[index % self.lock.stripes.len()]
+    }
+
+    /// `f`, with no other call on `key` between its reads and its writes: of
+    /// this process (on the blocking pool, calls run side by side), or another
+    /// process's. Calls on other keys do not wait. `f` never awaits.
+    fn locked_key<T>(&self, key: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.stripe(key).lock(f)
+    }
+
+    /// `f`, with no keyed call of this or another process between its reads
+    /// and its writes: for open-time work over the whole store. `f` never
+    /// awaits.
+    fn locked_all<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.lock.global.lock(|| {
+            let _held = self
+                .lock
+                .stripes
+                .iter()
+                .map(LockFile::acquire)
+                .collect::<Result<Vec<_>>>()?;
+            f()
+        })
     }
 
     /// The object `key`, as its file holds it now.
@@ -809,7 +879,7 @@ impl Local {
         };
         let blobs = vec![(blob, size)];
         let object = new_object(size, etag, headers, metadata);
-        let stored = self.locked(|| self.commit(key, object, blobs, guard))?;
+        let stored = self.locked_key(key, || self.commit(key, object, blobs, guard))?;
         Ok(stored.map(|o| Written {
             version: Some(o.version),
             etag: o.etag,
@@ -999,7 +1069,7 @@ impl Store for Local {
     async fn delete(&self, key: &str) -> Result<()> {
         let (me, key) = (self.clone(), key.to_owned());
         blocking(move || {
-            me.locked(|| {
+            me.locked_key(&key, || {
                 if let Some(meta) = me.meta(&key)? {
                     let path = me.meta_path(&key);
                     let dir = me.key_dir(&key);
@@ -1099,7 +1169,7 @@ impl Store for Local {
             let etag = hex(&md5(&body));
             let blob = me.put_blob(&body)?;
             let part = (etag.clone(), body.len() as u64, blob);
-            let old = me.locked(|| {
+            let old = me.locked_key(&key, || {
                 let mut state = me.upload(&key, &upload)?;
                 let old = state.parts.insert(n, part.clone());
                 me.save_upload(&upload, &state)?;
@@ -1124,13 +1194,13 @@ impl Store for Local {
             upload.to_owned(),
             parts.to_vec(),
         );
-        blocking(move || me.locked(|| me.complete_locked(&key, &upload, &parts))).await
+        blocking(move || me.locked_key(&key, || me.complete_locked(&key, &upload, &parts))).await
     }
 
     async fn abort(&self, key: &str, upload: &str) -> Result<()> {
         let (me, key, upload) = (self.clone(), key.to_owned(), upload.to_owned());
         blocking(move || {
-            me.locked(|| {
+            me.locked_key(&key, || {
                 let state = me.upload(&key, &upload)?;
                 me.forget(&upload, &state);
                 Ok(())
