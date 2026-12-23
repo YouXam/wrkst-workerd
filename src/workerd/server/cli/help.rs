@@ -46,6 +46,7 @@ macro_rules! cluster_options {
 Cluster (experimental):
       --cluster-addr <addr>          Cluster address, joining if config has none
       --cluster-advertise <addr>     Address peers reach this instance at
+      --cluster-listen-fd <fd>       Cluster listener on an inherited socket
   s3:// buckets read AWS_ENDPOINT_URL, AWS_REGION, AWS_ACCESS_KEY_ID,
   AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and AWS_CREDENTIALS_FILE,
   else the credentials endpoint of EKS Pod Identity or ECS;

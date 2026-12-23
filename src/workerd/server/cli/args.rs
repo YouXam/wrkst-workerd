@@ -232,6 +232,9 @@ pub struct ServeArgs {
     #[arg(long = "cluster-advertise", value_name = "addr")]
     pub cluster_advertise: Option<String>,
 
+    #[arg(long = "cluster-listen-fd", value_name = "fd", value_parser = parse_cluster_listen_fd)]
+    pub cluster_listen_fd: Option<u32>,
+
     #[arg(long, value_name = "addr")]
     pub debug_port: Option<String>,
 }
@@ -541,6 +544,12 @@ fn parse_admin_fd(param: &str) -> Result<u32, &'static str> {
         return Err(message);
     }
     Ok(fd)
+}
+
+/// `--cluster-listen-fd`: a descriptor number, as `--admin-fd` takes.
+fn parse_cluster_listen_fd(param: &str) -> Result<u32, &'static str> {
+    parse_admin_fd(param)
+        .map_err(|_| "Cluster listen value must be a file descriptor (non-negative integer).")
 }
 
 /// `<name>=<value>` options as a map, last value per name winning.

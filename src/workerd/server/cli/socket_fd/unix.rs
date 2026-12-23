@@ -52,6 +52,23 @@ impl InheritedSocket {
     }
 }
 
+/// `--cluster-listen-fd`: a duplicate of an inherited listening IPv4 or IPv6 socket, the
+/// cluster's listener for this process. The inherited descriptor stays open, as `--socket-fd`'s
+/// does, so a `--watch` re-exec passes it on under the same number.
+pub fn cluster_listener(fd: u32) -> Result<socket2::Socket, Error> {
+    let socket = InheritedSocket::take(fd)?;
+    let duplicate = socket.duplicate_for_server().map_err(Error::Os)?;
+    if duplicate
+        .local_addr()
+        .map_err(Error::Os)?
+        .as_socket()
+        .is_none()
+    {
+        return Err(Error::NotInet);
+    }
+    Ok(duplicate)
+}
+
 /// `--control-fd`: a duplicate of the descriptor, as a file the server writes its events to. The
 /// inherited descriptor stays open, as `--socket-fd`'s does.
 pub fn control_file(fd: u32) -> io::Result<std::fs::File> {

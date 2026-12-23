@@ -818,6 +818,15 @@ fn serve_options<T: CommandFactory>(
         socket_fd::admin_stream(fd)
             .unwrap_or_else(|error| usage_error::<T>(format!("--admin-fd={fd}: {error}")))
     });
+    if serve.cluster_listen_fd.is_some() && serve.cluster_address.is_some() {
+        usage_error::<T>(
+            "cluster is given both --cluster-addr and --cluster-listen-fd; use one".to_owned(),
+        );
+    }
+    let cluster_listen = serve.cluster_listen_fd.map(|fd| {
+        socket_fd::cluster_listener(fd)
+            .unwrap_or_else(|error| usage_error::<T>(format!("--cluster-listen-fd={fd}: {error}")))
+    });
     let options = RunOptions {
         socket_addresses: args::override_map(serve.socket_addr_overrides),
         socket_fds,
@@ -826,6 +835,7 @@ fn serve_options<T: CommandFactory>(
         debug_port: serve.debug_port,
         cluster_address: serve.cluster_address,
         cluster_advertise: serve.cluster_advertise,
+        cluster_listen,
         ..run_options(serve_or_test)
     };
     (options, inherited)

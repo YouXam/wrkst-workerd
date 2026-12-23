@@ -25,6 +25,8 @@ pub enum Error {
     NotListening,
     /// `--admin-fd`'s descriptor: not a connected `AF_UNIX` `SOCK_STREAM`.
     NotConnectedUnixStream,
+    /// `--cluster-listen-fd`'s descriptor: not a listening IPv4 or IPv6 socket.
+    NotInet,
     /// `--admin-fd` where the platform has no `AF_UNIX` streams to hand over.
     #[cfg_attr(
         unix,
@@ -43,6 +45,7 @@ impl fmt::Display for Error {
             Self::NotConnectedUnixStream => {
                 f.write_str("Admin value must be a connected Unix stream socket.")
             }
+            Self::NotInet => f.write_str("Socket must be a listening IPv4 or IPv6 socket."),
             Self::Unsupported => f.write_str(
                 "Admin value must be a connected Unix stream socket, which this platform cannot \
                  hand over.",
@@ -58,4 +61,5 @@ mod imp;
 
 pub use imp::InheritedSocket;
 pub use imp::admin_stream;
+pub use imp::cluster_listener;
 pub use imp::control_file;

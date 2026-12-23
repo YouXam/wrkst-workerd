@@ -326,13 +326,18 @@ fn addresses(
     Ok((address, advertise))
 }
 
-/// Binds the cluster port, before the services start.
-/// Returns the listener and the address to advertise.
+/// Binds the cluster port, before the services start, or takes `inherited` (an already
+/// listening socket, from `--cluster-listen-fd`). Returns the listener and the address to
+/// advertise.
 pub async fn bind(
     conf: cluster_config::Reader<'_>,
     address: Option<&str>,
     advertise: Option<&str>,
+    inherited: Option<socket2::Socket>,
 ) -> Result<(TcpListener, String)> {
+    if let Some(socket) = inherited {
+        return from_inherited(conf, advertise, socket);
+    }
     let (address, advertise) = addresses(conf, address, advertise)?;
     let listener = TcpListener::bind(&address)
         .await
@@ -342,6 +347,42 @@ pub async fn bind(
         Some(advertise) => with_bound_port(&advertise, bound.port()),
         // A host name that resolved to a wildcard.
         None if bound.ip().is_unspecified() => return Err(wildcard(&address)),
+        None => {
+            let advertise = bound.to_string();
+            refuse_public(conf, &advertise)?;
+            advertise
+        }
+    };
+    Ok((listener, advertise))
+}
+
+/// The cluster listener from an already listening inherited socket: the address to advertise is
+/// the socket's own, or `advertise`, with the bound port in place of a 0.
+fn from_inherited(
+    conf: cluster_config::Reader<'_>,
+    advertise: Option<&str>,
+    socket: socket2::Socket,
+) -> Result<(TcpListener, String)> {
+    let advertise = match advertise {
+        Some(advertise) => Some(advertise.to_owned()),
+        None if conf.has_advertise() => Some(text(conf.get_advertise())?),
+        None => None,
+    };
+    if let Some(advertise) = &advertise {
+        refuse_public(conf, advertise)?;
+    }
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| kj::failed!("--cluster-listen-fd: {e}"))?;
+    let std_listener: std::net::TcpListener = socket.into();
+    let bound = std_listener.local_addr().map_err(|e| kj::failed!("{e}"))?;
+    let listener =
+        TcpListener::from_std(std_listener).map_err(|e| kj::failed!("--cluster-listen-fd: {e}"))?;
+    let advertise = match advertise {
+        Some(advertise) => with_bound_port(&advertise, bound.port()),
+        None if bound.ip().is_unspecified() => {
+            return Err(wildcard(&bound.to_string()));
+        }
         None => {
             let advertise = bound.to_string();
             refuse_public(conf, &advertise)?;

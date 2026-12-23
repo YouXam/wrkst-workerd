@@ -88,6 +88,9 @@ pub struct RunOptions {
     /// `--cluster-addr` and `--cluster-advertise`.
     pub cluster_address: Option<String>,
     pub cluster_advertise: Option<String>,
+    /// `--cluster-listen-fd`: the cluster's listening socket, already bound and listening, as
+    /// the descriptor duplicated for the server to own. Takes the place of binding `--cluster-addr`.
+    pub cluster_listen: Option<socket2::Socket>,
     /// The source deployment of each appended service and of each service left absent because its
     /// deployment was skipped.
     pub deployments: Deployments,
@@ -182,6 +185,33 @@ impl Drop for ClearTasksOnDrop {
     }
 }
 
+/// The cluster port, bound before the services start, like the sockets; its address goes in the
+/// lease record. `None` unless the config has a cluster.
+async fn bind_cluster_port(
+    config: config::Reader<'_>,
+    options: &mut RunOptions,
+) -> Result<Option<(tokio::net::TcpListener, String)>> {
+    if !config.has_cluster() {
+        if options.cluster_listen.is_some() {
+            return Err(kj::failed!(
+                "--cluster-listen-fd: the config has no cluster."
+            ));
+        }
+        return Ok(None);
+    }
+    let conf = config.get_cluster().map_err(capnp_error)?;
+    let (address, advertise) = (&options.cluster_address, &options.cluster_advertise);
+    Ok(Some(
+        cluster::bind(
+            conf,
+            address.as_deref(),
+            advertise.as_deref(),
+            options.cluster_listen.take(),
+        )
+        .await?,
+    ))
+}
+
 /// Binds the sockets, starts the inspector, builds the service graph, and starts the listeners.
 /// Config errors go to `report`; there is nothing to run (`None`) if it refuses to serve with
 /// them. `for_test` exempts the `TEST_TMPDIR` directory override from the unmatched-override
@@ -221,15 +251,7 @@ async fn start(
         control.listen_inspector(port);
     }
 
-    // The cluster port is bound before the services, like the sockets: its address goes in the
-    // lease record.
-    let cluster_port = if config.has_cluster() {
-        let conf = config.get_cluster().map_err(capnp_error)?;
-        let (address, advertise) = (&options.cluster_address, &options.cluster_advertise);
-        Some(cluster::bind(conf, address.as_deref(), advertise.as_deref()).await?)
-    } else {
-        None
-    };
+    let cluster_port = bind_cluster_port(config, &mut options).await?;
     let server = Server::start(
         Rc::clone(&factory),
         &options.overrides,

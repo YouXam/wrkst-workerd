@@ -30,6 +30,12 @@ impl InheritedSocket {
     }
 }
 
+/// `--cluster-listen-fd`: a duplicate of an inherited listening socket, the cluster's listener.
+pub fn cluster_listener(fd: u32) -> Result<socket2::Socket, Error> {
+    let socket = InheritedSocket::take(fd)?;
+    socket.duplicate_for_server().map_err(Error::Os)
+}
+
 /// `--control-fd`: a duplicate of the C runtime descriptor's handle (a parent passes extra
 /// descriptors through the C runtime's handle table, as Node.js does), as a file the server writes
 /// its events to. The inherited descriptor stays open, as on Unix.
