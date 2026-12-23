@@ -660,10 +660,6 @@ impl Compiler<'_> {
 
     /// Writes a Durable Object namespace binding, taking the next actor channel, when the class
     /// has a namespace; reports the error otherwise.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "local and remote namespaces, one path each"
-    )]
     fn actor_namespace(
         &mut self,
         designator: binding::durable_object_namespace_designator::Reader<'_>,

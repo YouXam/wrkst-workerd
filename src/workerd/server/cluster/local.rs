@@ -121,9 +121,7 @@ fn segment_may_start_with(name: &str, prefix: &str) -> bool {
         };
         return bytes.starts_with(prefix.as_bytes()) || prefix.as_bytes().starts_with(&bytes);
     }
-    super::unhex(name)
-        .map(|bytes| bytes.starts_with(prefix.as_bytes()))
-        .unwrap_or(false)
+    super::unhex(name).is_some_and(|bytes| bytes.starts_with(prefix.as_bytes()))
 }
 
 #[derive(Clone)]
@@ -268,6 +266,10 @@ impl Local {
         Self::open_impl(root, min_part, hook)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "the test hook exists only under cfg(test)")
+    )]
     fn open_impl(root: &Path, min_part: u64, hook: OpenHook) -> Result<Self> {
         for dir in ["objects", "tree", "uploads", "blobs", "tmp"] {
             std::fs::create_dir_all(root.join(dir))?;
@@ -282,8 +284,6 @@ impl Local {
             #[cfg(test)]
             hook,
         };
-        #[cfg(not(test))]
-        let _ = hook;
         store.sweep()?;
         store.locked(|| store.migrate())?;
         Ok(store)
@@ -344,11 +344,11 @@ impl Local {
     /// hex-encoded; longer ones keep a hex prefix of their bytes and a digest, so a path
     /// component stays within the filesystem's name limit.
     fn segment_name(segment: &str) -> String {
+        const PREFIX: usize = 80;
         if segment.is_empty() {
             return "x".to_owned();
         }
         let bytes = segment.as_bytes();
-        const PREFIX: usize = 80;
         if bytes.len() <= PREFIX {
             return hex(bytes);
         }
@@ -406,7 +406,7 @@ impl Local {
             if !dir.is_dir() {
                 return Ok(index);
             }
-            self.walk(&dir, &mut read_meta)?;
+            Self::walk(&dir, &mut read_meta)?;
         } else {
             // A first-segment prefix: only segments that may start with it match.
             let entries = match std::fs::read_dir(&dir) {
@@ -424,14 +424,14 @@ impl Local {
                 }
             }
             for path in matching {
-                self.walk(&path, &mut read_meta)?;
+                Self::walk(&path, &mut read_meta)?;
             }
         }
         Ok(index)
     }
 
     /// Walks the key subtree at `dir`, calling `f` for each directory holding an object (`m`).
-    fn walk(&self, dir: &Path, f: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    fn walk(dir: &Path, f: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -451,7 +451,7 @@ impl Local {
             f(dir)?;
         }
         for child in children {
-            self.walk(&child, f)?;
+            Self::walk(&child, f)?;
         }
         Ok(())
     }
@@ -472,9 +472,8 @@ impl Local {
         let mut moves = Vec::new();
         for entry in entries {
             let entry = entry?;
-            let json = match std::fs::read(entry.path()) {
-                Ok(json) => json,
-                Err(_) => continue,
+            let Ok(json) = std::fs::read(entry.path()) else {
+                continue;
             };
             let Some(meta) = serde_json::from_slice(&json)
                 .ok()
@@ -557,6 +556,14 @@ impl Local {
     }
 
     /// A durable commit step, recorded for tests.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "a commit step does nothing outside tests"
+        )
+    )]
     fn step(&self, event: &str) -> Result<()> {
         #[cfg(test)]
         {

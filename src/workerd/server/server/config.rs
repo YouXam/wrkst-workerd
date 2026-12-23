@@ -2891,6 +2891,7 @@ impl ServerHandle {
     }
 
     /// A cluster peer's `registerActorAlarm`.
+    #[expect(clippy::unnecessary_box_returns, reason = "cxx requires a Box")]
     pub(crate) fn register_peer_actor_alarm(
         &self,
         service_name: &str,
@@ -2933,6 +2934,7 @@ impl ServerHandle {
     }
 
     /// The debug port's `registerActorAlarm`.
+    #[expect(clippy::unnecessary_box_returns, reason = "cxx requires a Box")]
     pub(crate) fn register_debug_actor_alarm(
         &self,
         service_name: &str,
@@ -2944,6 +2946,7 @@ impl ServerHandle {
         self.register_actor_alarm_task(service_name, class_name, actor, name, at_ms)
     }
 
+    #[expect(clippy::unnecessary_box_returns, reason = "cxx requires a Box")]
     fn register_actor_alarm_task(
         &self,
         service_name: &str,
@@ -2999,7 +3002,7 @@ async fn register_actor_alarm(
     let name = (!name.is_empty()).then_some(name);
     namespace.adopt_alarm(actor, name, at_ms)?;
     node.cluster
-        .opened_alarm(&unique_key, actor, name, at_ms)
+        .opened_alarm(unique_key, actor, name, at_ms)
         .await
         .map_err(|e| kj::failed!("indexing an alarm: {e}"))?;
     Ok(())

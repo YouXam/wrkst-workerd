@@ -2063,7 +2063,7 @@ impl ActorContainer {
         let alarm = if target.is_some() {
             let unique_key = ns.unique_key().unwrap_or_default();
             ns.cluster()
-                .and_then(|node| node.cluster.armed_alarm(&unique_key, &self.key))
+                .and_then(|node| node.cluster.armed_alarm(unique_key, &self.key))
         } else {
             None
         };
@@ -2122,7 +2122,9 @@ impl ActorContainer {
         let factory = Rc::clone(&ns.factory);
         factory.spawn_detached(
             async move {
-                let _done = done;
+                // Keeps the handoff marked until the task ends, when however it ends the
+                // `HandedOff` drop wakes the requests waiting for it.
+                let handed_off = done;
                 let _slot = slot;
                 let moved = match target {
                     Some(target) => led.hand_off_to(target).await,
@@ -2131,12 +2133,12 @@ impl ActorContainer {
                 // The handoff is done only now: the object's leadership left this instance, so
                 // its old container leaves the map before requests waiting on the handoff wake
                 // and resolve again.
-                ns.remove_container(&_done.0);
+                ns.remove_container(&handed_off.0);
                 if moved {
                     ns.clear_storage(&key);
                     if alarm.is_some() {
                         if let (Some(node), Some(unique_key)) = (ns.cluster(), ns.unique_key())
-                            && let Err(e) = node.cluster.clear_alarm(&unique_key, &key).await
+                            && let Err(e) = node.cluster.clear_alarm(unique_key, &key).await
                         {
                             tracing::warn!("cluster: clearing {key}'s alarm entry: {e}");
                         }

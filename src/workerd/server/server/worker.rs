@@ -231,10 +231,6 @@ impl WorkerService {
     /// Compiles the worker `conf` (the config's service `service_index`, named `name`) and
     /// prepares its link. Config errors are reported, not returned: a worker with errors still
     /// exists so that the rest of the config's errors can be found.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per part of the Worker it is built from"
-    )]
     pub async fn new(
         factory: Rc<Factory>,
         name: &str,
@@ -263,10 +259,6 @@ impl WorkerService {
     /// inbound listeners of its own; the errors it compiles with are `report`'s, so that the
     /// caller can hand them back instead of failing the server. `local_actor_configs` are the
     /// namespaces its own config declares (`collect_dynamic_actor_configs`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per part of the Worker it is built from"
-    )]
     pub async fn new_from_flat(
         factory: Rc<Factory>,
         name: &str,
@@ -1077,14 +1069,14 @@ impl WorkerService {
                 this.start_request_resolved(
                     entrypoint.as_deref(),
                     props,
-                    actor,
+                    actor.as_ref(),
                     metadata,
                     is_tracer,
                 )
             })
             .into_kj());
         }
-        self.start_request_resolved(entrypoint, props, actor, metadata, is_tracer)
+        self.start_request_resolved(entrypoint, props, actor.as_ref(), metadata, is_tracer)
     }
 
     /// Resolves the targets of the Worker's remote Durable Object namespace bindings, which are
@@ -1138,7 +1130,7 @@ impl WorkerService {
         self: &Rc<Self>,
         entrypoint: Option<&str>,
         props: Option<KjOwn<Frankenvalue>>,
-        actor: Option<Rc<KjOwn<ffi::ActorHandle>>>,
+        actor: Option<&Rc<KjOwn<ffi::ActorHandle>>>,
         metadata: KjOwn<RequestMetadata>,
         is_tracer: bool,
     ) -> Result<KjOwn<WorkerInterface>> {
@@ -1167,7 +1159,7 @@ impl WorkerService {
             &self.worker,
             entrypoint.into(),
             props.into(),
-            actor.as_deref().map(|actor| &**actor).into(),
+            actor.map(|actor| &***actor).into(),
             Box::new(ChannelFactory(channels)),
             metadata,
             WorkerInterfaceList::new(tails),
