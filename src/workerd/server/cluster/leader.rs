@@ -255,17 +255,18 @@ impl Leaders {
             self.retiring.borrow_mut().remove(&key);
             self.dormant.borrow_mut().remove(&key);
             layout.clear()?;
-            let cache = cache_root(path);
-            crate::blocking(move || remove_dir(&cache)).await?;
             if let Some(recover) = recover {
                 // Nothing in the bucket: an object that committed nothing.
                 let log = self.client(ns, actor);
                 let spool = crate::log::with_suffix(path, ".restore");
                 let restored = crate::log::restore(&log, recover as u32, &spool).await;
-                let placed = restored.and_then(|(end, lanes)| {
-                    databases = place(layout, lanes)?;
-                    Ok(end)
-                });
+                let placed = match restored {
+                    Ok((end, lanes)) => {
+                        databases = place(layout, lanes).await?;
+                        Ok(end)
+                    }
+                    Err(e) => Err(e),
+                };
                 let spool_removed = spool.clone();
                 crate::blocking(move || remove_dir(&spool_removed)).await?;
                 let end = placed?;
@@ -280,7 +281,7 @@ impl Leaders {
         // The state the epoch inherits is its session's snapshot at frame
         // 0, written from the files on the blocking pool; a new object has
         // none.
-        let cache = open_cache(path, led.epoch)?;
+        let cache = open_cache(path, led.epoch).await?;
         let session = led.epoch as u32;
         let (snapshot, lanes) = if self.opened.borrow().contains_key(&key) {
             (None, Vec::new())
@@ -772,12 +773,25 @@ struct Replica {
     session: u32,
 }
 
-/// The copies' directory for `epoch` of the database at `path`, created
-/// empty. Other epochs' copies are removed.
-fn open_cache(path: &Path, epoch: Epoch) -> Result<PathBuf> {
+/// The copies' directory for `epoch` of the database at `path`, made if
+/// missing. Other epochs' copies are removed; this epoch's are kept, since
+/// they are this node's copies of the same session's files.
+async fn open_cache(path: &Path, epoch: Epoch) -> Result<PathBuf> {
+    let path = path.to_owned();
+    crate::blocking(move || open_cache_sync(&path, epoch)).await
+}
+
+fn open_cache_sync(path: &Path, epoch: Epoch) -> Result<PathBuf> {
     let root = cache_root(path);
-    remove_dir(&root)?;
     let cache = root.join(format!("e{epoch}"));
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries {
+            let entry = entry?;
+            if entry.path() != cache {
+                remove_dir(&entry.path())?;
+            }
+        }
+    }
     std::fs::create_dir_all(&cache)?;
     Ok(cache)
 }
@@ -847,18 +861,29 @@ async fn put(replica: &Replica, to: Sequence, staged: Option<Vec<u8>>) -> Result
     upload(replica, file).await.map(Some)
 }
 
-/// Moves restored `lanes` to where `layout` places them. Returns each
-/// lane's name and database.
-fn place(layout: &dyn Layout, lanes: Vec<(String, PathBuf)>) -> Result<Vec<(String, PathBuf)>> {
+/// Moves restored `lanes` to where `layout` places them, the renames on the
+/// blocking pool. Returns each lane's name and database.
+async fn place(
+    layout: &dyn Layout,
+    lanes: Vec<(String, PathBuf)>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut moves = Vec::new();
     let mut databases = Vec::new();
     for (lane, file) in lanes {
         let path = layout.place(&lane)?;
-        std::fs::rename(&file, &path)?;
+        moves.push((file, path.clone()));
         databases.push((lane, path));
     }
     if !databases.iter().any(|(lane, _)| lane == DB) {
         databases.push((DB.to_owned(), layout.place(DB)?));
     }
+    crate::blocking(move || {
+        for (from, to) in moves {
+            std::fs::rename(&from, &to)?;
+        }
+        Ok(())
+    })
+    .await?;
     Ok(databases)
 }
 
@@ -877,6 +902,26 @@ mod tests {
             frame,
             size,
         }
+    }
+
+    #[test]
+    fn opening_a_cache_keeps_the_epochs_copies_and_drops_other_epochs() {
+        let dir =
+            std::env::temp_dir().join(format!("cache-{}", crate::hex(&rand::random::<[u8; 8]>())));
+        let db = dir.join("o.sqlite");
+        let root = cache_root(&db);
+        std::fs::create_dir_all(root.join("e2")).unwrap();
+        std::fs::write(root.join("e2/log-00000002-00000001"), b"copy").unwrap();
+        std::fs::create_dir_all(root.join("e1")).unwrap();
+        std::fs::write(root.join("e1/log-00000001-00000001"), b"old").unwrap();
+        let cache = futures::executor::block_on(open_cache(&db, 2)).unwrap();
+        assert_eq!(cache, root.join("e2"));
+        assert_eq!(
+            std::fs::read(cache.join("log-00000002-00000001")).unwrap(),
+            b"copy"
+        );
+        assert!(!root.join("e1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
