@@ -62,8 +62,18 @@ pub fn reexec_without_glibc_rseq() {
         return;
     }
 
-    let Ok(exe) = std::env::current_exe() else {
-        return;
+    // The running image's own executable, opened rather than named: a memfd runtime (as wrkstd
+    // embeds) is an unlinked file whose path (`/memfd:... (deleted)`) cannot be executed, and
+    // neither can a binary deleted while running. `/proc/self/exe` always opens the image.
+    let (exe, held) = match std::fs::File::open("/proc/self/exe") {
+        Ok(file) => {
+            let exe = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file));
+            (std::ffi::OsString::from(exe), Some(file))
+        }
+        Err(_) => match std::env::current_exe() {
+            Ok(exe) => (exe.into_os_string(), None),
+            Err(_) => return,
+        },
     };
     let mut args = std::env::args_os();
     let mut command = Command::new(exe);
@@ -74,6 +84,7 @@ pub fn reexec_without_glibc_rseq() {
         .args(args)
         .env("GLIBC_TUNABLES", with_rseq_tunable(current))
         .exec();
+    drop(held);
     eprintln!("workerd: could not re-execute to give tcmalloc per-CPU caches: {error}");
 }
 
