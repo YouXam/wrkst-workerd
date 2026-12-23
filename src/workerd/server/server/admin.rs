@@ -434,17 +434,24 @@ impl Server {
     /// namespaces advertising `address`, hottest first by recent request heat, and answers how
     /// many moved. Each object is handed off like a removal's: WebSockets close with 1001, work
     /// in flight finishes within the stop timeout, and the leader record then names the target
-    /// at the next epoch, which opens the object from the bucket on its next request.
+    /// at the next epoch, which opens the object from the bucket on its next request. The admin
+    /// queue's turn is held only until the objects are marked as handing off, not while their
+    /// handoffs run.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "selecting, handing off and recording the moved objects"
+    )]
     pub(crate) async fn move_actors(
         self: &Rc<Self>,
         service_name: String,
         share: f32,
         address: String,
+        by_heat: bool,
     ) -> MoveActorsOutcome {
         let Some(turn) = self.admin().reserve() else {
             return MoveActorsOutcome::error("moveActors queue is full.");
         };
-        let _turn = turn.wait().await;
+        let turn = turn.wait().await;
         if service_name.is_empty() || address.is_empty() {
             return MoveActorsOutcome::error("serviceName and address must not be empty.");
         }
@@ -496,6 +503,11 @@ impl Server {
         let mut candidates: Vec<(Rc<actor::ActorNamespace>, String, String, f64)> = Vec::new();
         for (namespace, unique_key) in &namespaces {
             for (key, heat) in namespace.led_roots() {
+                // An object moved recently is not selected again until the cooldown passes, so
+                // successive rebalances do not bounce it between members.
+                if self.actor_moved_recently(unique_key, &key, now) {
+                    continue;
+                }
                 candidates.push((Rc::clone(namespace), unique_key.clone(), key, heat.at(now)));
             }
         }
@@ -508,33 +520,108 @@ impl Server {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let count = share_count(total, share);
+        let count = if by_heat {
+            heat_count(&candidates, share)
+        } else {
+            share_count(total, share)
+        };
         let mut groups: Vec<(Rc<actor::ActorNamespace>, Vec<String>)> = Vec::new();
-        for (namespace, _, key, _) in candidates.into_iter().take(count) {
-            if let Some((_, keys)) = groups.iter_mut().find(|(ns, _)| Rc::ptr_eq(ns, &namespace)) {
-                keys.push(key);
+        let chosen: Vec<_> = candidates.into_iter().take(count).collect();
+        for (namespace, _, key, _) in &chosen {
+            if let Some((_, keys)) = groups.iter_mut().find(|(ns, _)| Rc::ptr_eq(ns, namespace)) {
+                keys.push(key.clone());
             } else {
-                groups.push((namespace, vec![key]));
+                groups.push((Rc::clone(namespace), vec![key.clone()]));
             }
         }
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(actor::HANDOFFS_AT_ONCE));
         let moved = Rc::new(Cell::new(0u32));
+        let moved_objects: Rc<RefCell<Vec<MovedActor>>> = Rc::default();
         let mut handoffs: Vec<futures::future::LocalBoxFuture<'static, ()>> = Vec::new();
         for (namespace, keys) in groups {
-            for handoff in namespace.hand_off_to(&keys, &target, &slots) {
+            let unique_key = namespace.unique_key().unwrap_or_default().to_owned();
+            let service = namespace.service();
+            let class_name = namespace.class_name();
+            for (key, handoff) in namespace.hand_off_to(&keys, &target, &slots) {
                 let moved = Rc::clone(&moved);
+                let moved_objects = Rc::clone(&moved_objects);
+                let actor = MovedActor {
+                    unique_key: unique_key.clone(),
+                    service: service.clone(),
+                    class_name: class_name.clone(),
+                    key,
+                };
                 handoffs.push(
                     async move {
                         if handoff.await {
                             moved.set(moved.get() + 1);
+                            moved_objects.borrow_mut().push(actor);
                         }
                     }
                     .boxed_local(),
                 );
             }
         }
+        // Every selected object is marked as handing off and its handoff is under way. The one
+        // thing the queue is there to serialize is done: waiting for the handoffs, which wait
+        // for the requests in flight (seconds under load), must not hold up an `addWorker`,
+        // `removeWorker` or other admin change queued behind this move. A removal of the same
+        // service now waits for these handoffs (`ActorNamespace::handoffs`) rather than
+        // starting another handoff of the same object.
+        drop(turn);
         futures::future::join_all(handoffs).await;
+        let moved_objects: Vec<MovedActor> = moved_objects.borrow_mut().drain(..).collect();
+        let now = ::cluster::now_ms();
+        for actor in &moved_objects {
+            self.note_actor_moved(&actor.unique_key, &actor.key, now);
+        }
+        // The member that received the objects keeps the same cooldown, so it does not hand
+        // them straight back.
+        self.note_moved_on_target(&target, &address, &moved_objects)
+            .await;
         MoveActorsOutcome::moved(moved.get())
+    }
+
+    /// Tells the member `target` that `moveActors` moved `moved` to it, so its own `moveActors`
+    /// leaves them alone for the cooldown. A failure is logged: the local guard still holds.
+    async fn note_moved_on_target(&self, target: &str, address: &str, moved: &[MovedActor]) {
+        if moved.is_empty() {
+            return;
+        }
+        let Some(cluster) = self.cluster() else {
+            return;
+        };
+        let Some(actual) = cluster.cluster.address(target, ::cluster::now_ms()) else {
+            tracing::warn!("cluster: telling {target} of moved objects: it is not live");
+            return;
+        };
+        let connection = match cluster.connection(target, &actual).await {
+            Ok(connection) => connection,
+            Err(e) => {
+                tracing::warn!("cluster: telling {target} of moved objects at {address}: {e}");
+                return;
+            }
+        };
+        let mut by_class: std::collections::HashMap<(&str, &str), Vec<String>> =
+            std::collections::HashMap::new();
+        for actor in moved {
+            by_class
+                .entry((&actor.service, &actor.class_name))
+                .or_default()
+                .push(actor.key.clone());
+        }
+        for ((service, class_name), actors) in by_class {
+            if let Err(e) =
+                ffi::rpc_client_note_actors_moved(&connection.client, service, class_name, actors)
+                    .await
+            {
+                tracing::warn!(
+                    "cluster: telling {target} of moved objects: {}",
+                    crate::Error::from(e).description()
+                );
+                return;
+            }
+        }
     }
 
     /// Whoever serves a namespace now schedules its alarms: entries in the index left by an
@@ -772,6 +859,46 @@ fn share_count(total: usize, share: f32) -> usize {
     }
 }
 
+/// One object `moveActors` moved, for the cooldown bookkeeping.
+struct MovedActor {
+    unique_key: String,
+    service: String,
+    class_name: String,
+    key: String,
+}
+
+/// How many of the hottest objects, sorted by descending heat, `moveActors` hands off by heat:
+/// the fewest whose summed heat reaches `share` of the total, at least one when `share` is above
+/// 0 and any heat exists, and below 1 leaving at least one object here.
+fn heat_count(
+    candidates: &[(Rc<actor::ActorNamespace>, String, String, f64)],
+    share: f32,
+) -> usize {
+    if candidates.is_empty() || share <= 0.0 {
+        return 0;
+    }
+    let total: f64 = candidates.iter().map(|c| c.3.max(0.0)).sum();
+    if total <= 0.0 {
+        return 0;
+    }
+    let target = f64::from(share) * total;
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for candidate in candidates {
+        if sum >= target {
+            break;
+        }
+        sum += candidate.3.max(0.0);
+        count += 1;
+    }
+    // A fraction below 1 leaves at least one object here, as the count share does.
+    if share < 1.0 && candidates.len() > 1 {
+        count.min(candidates.len() - 1)
+    } else {
+        count.max(1).min(candidates.len())
+    }
+}
+
 /// The disk service the Worker config names for its Durable Objects' storage, if any.
 fn durable_object_disk(conf: worker::Reader<'_>) -> Option<String> {
     match conf.get_durable_object_storage().which() {
@@ -883,6 +1010,7 @@ pub struct MoveActorsTask {
     service_name: String,
     share: f32,
     address: String,
+    by_heat: bool,
 }
 
 /// The admin channel's `moveActors` (`WorkerdAdmin.moveActors`): takes the request, to be run
@@ -892,12 +1020,14 @@ pub fn move_actors_task_new(
     service_name: String,
     share: f32,
     address: String,
+    by_heat: bool,
 ) -> Result<Box<MoveActorsTask>> {
     Ok(Box::new(MoveActorsTask {
         server: Rc::downgrade(&handle.server()?),
         service_name,
         share,
         address,
+        by_heat,
     }))
 }
 
@@ -908,11 +1038,14 @@ pub async fn move_actors_task_run(task: Box<MoveActorsTask>) -> Result<MoveActor
         service_name,
         share,
         address,
+        by_heat,
     } = *task;
     let server = server
         .upgrade()
         .ok_or_else(|| kj::disconnected!("the server is shutting down"))?;
-    Ok(server.move_actors(service_name, share, address).await)
+    Ok(server
+        .move_actors(service_name, share, address, by_heat)
+        .await)
 }
 
 /// One `dispatchScheduled` request's execution, shared by the event's runner and by whoever waits

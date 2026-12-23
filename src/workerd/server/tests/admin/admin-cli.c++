@@ -6,17 +6,22 @@
 // that drive several workerd processes (`dynamic-handoff-test.py`). One connection serves every
 // command: `add <name> <source>`, `do <class> <uniqueKey> <name> <source>`, `remove <name>`,
 // `stats`, `repoint <worker> <binding> <targetService> <address>`,
-// `move <service> <share> <address>`,
+// `move <service> <share> <address> [heat]`,
 // `svcbind <name> <source> <binding> <targetService> <address> [entrypoint] [propsJson]`,
 // `dobind <name> <source> <binding> <targetService> <class> <address>`,
 // `dopair <name> <source> <localClass> <uniqueKey> <binding> <targetService> <targetClass>
-// <address>`, `quit`.
+// <address>`, `bg move <service> <share> <address> [heat]`, `quit`. `bg move` sends without
+// waiting, answers `started`, and prints its answer as a later line prefixed `bg `.
 #include <workerd/server/workerd-admin.capnp.h>
 #include <workerd/server/workerd.capnp.h>
 
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
 
+#include <poll.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -35,6 +40,27 @@ static std::string readFile(const std::string& path) {
   return text.str();
 }
 
+struct BackgroundErrors final: kj::TaskSet::ErrorHandler {
+  void taskFailed(kj::Exception&& e) override {
+    fprintf(stderr, "background admin command failed: %s\n", e.getDescription().cStr());
+    fflush(stderr);
+  }
+};
+
+static kj::String moveActorsAnswer(admin::MoveActorsResult::Reader result) {
+  switch (result.which()) {
+    case admin::MoveActorsResult::Which::MOVED:
+      return kj::str("moved ", result.getMoved());
+    case admin::MoveActorsResult::Which::NOT_FOUND:
+      return kj::str("notFound");
+    case admin::MoveActorsResult::Which::UNAVAILABLE:
+      return kj::str("unavailable");
+    case admin::MoveActorsResult::Which::ERROR:
+      return kj::str("error: ", result.getError().cStr());
+  }
+  KJ_FAIL_REQUIRE("unknown MoveActorsResult");
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <admin-fd>\n", argv[0]);
@@ -44,13 +70,47 @@ int main(int argc, char** argv) {
   auto stream = io.lowLevelProvider->wrapSocketFd(atoi(argv[1]));
   capnp::TwoPartyClient rpc(*stream);
   auto client = rpc.bootstrap().castAs<admin::WorkerdAdmin>();
-
-  std::string line;
-  while (std::getline(std::cin, line)) {
-    std::istringstream words(line);
-    std::string op, name, source, className, uniqueKey;
-    words >> op;
-    if (op == "quit") return 0;
+  BackgroundErrors backgroundErrors;
+  kj::TaskSet tasks(backgroundErrors);
+  std::string pending;
+  bool eof = false;
+  for (;;) {
+    size_t newline;
+    while ((newline = pending.find('\n')) != std::string::npos) {
+      std::string line = pending.substr(0, newline);
+      pending.erase(0, newline + 1);
+      std::istringstream words(line);
+      std::string op, name, source, className, uniqueKey;
+      words >> op;
+      if (op == "quit") return 0;
+      if (op == "bg") {
+        std::string cmd;
+        words >> cmd;
+        if (cmd != "move") {
+          fprintf(stderr, "usage: bg move <service> <share> <address> [heat]\n");
+          return 2;
+        }
+        std::string service, address, mode;
+        double share = 0;
+        words >> service >> share >> address;
+        auto request = client.moveActorsRequest();
+        request.setServiceName(service.c_str());
+        request.setShare(static_cast<float>(share));
+        request.setAddress(address.c_str());
+        if (words >> mode) {
+          request.setByHeat(mode == "heat");
+        }
+        auto promise = request.send().dropPipeline();
+        tasks.add(promise.then(
+            [](capnp::Response<admin::WorkerdAdmin::MoveActorsResults>&& reply) {
+          auto answer = moveActorsAnswer(reply.getResult());
+          printf("bg %s\n", answer.cStr());
+          fflush(stdout);
+        }));
+        printf("started\n");
+        fflush(stdout);
+        continue;
+      }
     if (op == "stats") {
       auto reply = client.statsRequest().send().wait(io.waitScope);
       printf("stats %u\n", reply.getWorkerServiceCount());
@@ -79,29 +139,18 @@ int main(int argc, char** argv) {
           break;
       }
     } else if (op == "move") {
-      std::string service, address;
+      std::string service, address, mode;
       double share = 0;
       words >> service >> share >> address;
       auto request = client.moveActorsRequest();
       request.setServiceName(service.c_str());
       request.setShare(static_cast<float>(share));
       request.setAddress(address.c_str());
-      auto reply = request.send().wait(io.waitScope);
-      auto result = reply.getResult();
-      switch (result.which()) {
-        case admin::MoveActorsResult::Which::MOVED:
-          printf("moved %u\n", result.getMoved());
-          break;
-        case admin::MoveActorsResult::Which::NOT_FOUND:
-          printf("notFound\n");
-          break;
-        case admin::MoveActorsResult::Which::UNAVAILABLE:
-          printf("unavailable\n");
-          break;
-        case admin::MoveActorsResult::Which::ERROR:
-          printf("error: %s\n", result.getError().cStr());
-          break;
+      if (words >> mode) {
+        request.setByHeat(mode == "heat");
       }
+      auto reply = request.send().wait(io.waitScope);
+      printf("%s\n", moveActorsAnswer(reply.getResult()).cStr());
     } else if (op == "dopair") {
       // A Worker with a local Durable Object class bound as SELF and a remote namespace binding
       // to another service's class, for a pair of Workers that bind each other.
@@ -283,6 +332,26 @@ int main(int argc, char** argv) {
       }
     }
     fflush(stdout);
+    }
+    if (eof) {
+      if (tasks.isEmpty()) break;
+    }
+    io.waitScope.poll();
+    if (!eof) {
+      struct pollfd input = {0, POLLIN, 0};
+      int ready = ::poll(&input, 1, tasks.isEmpty() ? -1 : 10);
+      if (ready > 0 && (input.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        char buffer[4096];
+        ssize_t count = ::read(0, buffer, sizeof(buffer));
+        if (count > 0) {
+          pending.append(buffer, static_cast<size_t>(count));
+        } else if (count == 0 || (errno != EINTR && errno != EAGAIN)) {
+          eof = true;
+        }
+      }
+    } else if (!tasks.isEmpty()) {
+      usleep(1000);
+    }
   }
   return 0;
 }

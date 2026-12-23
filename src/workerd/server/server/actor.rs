@@ -596,11 +596,29 @@ impl ActorNamespace {
     ) -> Vec<(Heat, LocalBoxFuture<'static, ()>)> {
         let actors = self.actors.borrow();
         let handoffs = actors.values().map(|c| {
+            let heat = c.heat.get();
+            // A handoff already under way (a `moveActors` one): wait for it rather than start
+            // another, which would stop the same object twice. Once it ends, an object it did
+            // not move (its handoff was cancelled before taking the leadership) is handed off
+            // here, as this drain needs.
+            if let Some(mut done) = c.handoff() {
+                let ns = Weak::clone(&self.this);
+                let c = Rc::clone(c);
+                let slots = std::sync::Arc::clone(slots);
+                let handoff = async move {
+                    let _ = done.wait_for(|done| *done).await;
+                    if c.led.borrow().is_some() {
+                        *c.handoff.borrow_mut() = Some(watch::channel(false).0);
+                        let _ = c.hand_off(ns, Some(in_flight), slots, None).await;
+                    }
+                };
+                return (heat, handoff.boxed_local());
+            }
             *c.handoff.borrow_mut() = Some(watch::channel(false).0);
             let ns = Weak::clone(&self.this);
             let handoff =
                 Rc::clone(c).hand_off(ns, Some(in_flight), std::sync::Arc::clone(slots), None);
-            (c.heat.get(), handoff.map(|_| ()).boxed_local())
+            (heat, handoff.map(|_| ()).boxed_local())
         });
         handoffs.collect()
     }
@@ -622,7 +640,7 @@ impl ActorNamespace {
         keys: &[String],
         target: &str,
         slots: &std::sync::Arc<tokio::sync::Semaphore>,
-    ) -> Vec<LocalBoxFuture<'static, bool>> {
+    ) -> Vec<(String, LocalBoxFuture<'static, bool>)> {
         let actors = self.actors.borrow();
         let mut handoffs = Vec::new();
         for key in keys {
@@ -645,7 +663,10 @@ impl ActorNamespace {
                 }
                 .boxed_local(),
             );
-            handoffs.push(async move { rx.await.unwrap_or(false) }.boxed_local());
+            handoffs.push((
+                key.clone(),
+                async move { rx.await.unwrap_or(false) }.boxed_local(),
+            ));
         }
         handoffs
     }
@@ -750,6 +771,16 @@ impl ActorNamespace {
             ),
             None => (None, None, None),
         }
+    }
+
+    /// The Worker service the namespace belongs to.
+    pub fn service(&self) -> String {
+        self.service.clone()
+    }
+
+    /// The Durable Object class the namespace belongs to.
+    pub fn class_name(&self) -> String {
+        self.class_name.clone()
     }
 
     /// The `uniqueKey` of a durable namespace; none for an ephemeral one.

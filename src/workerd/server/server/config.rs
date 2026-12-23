@@ -654,6 +654,10 @@ impl Drop for Services {
     }
 }
 
+/// How long after `moveActors` moved an object it is not selected again by `moveActors`, on
+/// either member.
+pub(crate) const MOVE_COOLDOWN_MS: u64 = 60_000;
+
 /// The server: the service graph of one run.
 pub struct Server {
     report: Reporter,
@@ -682,6 +686,10 @@ pub struct Server {
     worker_loaders: RefCell<WorkerLoaders>,
     /// This instance's cluster, in cluster mode.
     cluster: Option<Rc<ClusterNode>>,
+    /// When `moveActors` last moved each object, by `(uniqueKey, actor key)` in ms, on this
+    /// member whether it sent the object or received it (`MOVE_COOLDOWN_MS`), so a rebalancer
+    /// calling repeatedly does not bounce an object back and forth.
+    moved: RefCell<HashMap<(String, String), u64>>,
     /// Declared last, so that it is dropped last: the services (and their isolates) refer to it.
     factory: Rc<Factory>,
 }
@@ -961,6 +969,23 @@ impl Server {
     #[must_use]
     pub fn cluster(&self) -> Option<&Rc<ClusterNode>> {
         self.cluster.as_ref()
+    }
+
+    /// Records that `moveActors` moved the object `actor` of the namespace `unique_key` at
+    /// `now_ms`, on this member whether it sent or received it.
+    pub(crate) fn note_actor_moved(&self, unique_key: &str, actor: &str, now_ms: u64) {
+        let mut moved = self.moved.borrow_mut();
+        moved.retain(|_, at| now_ms.saturating_sub(*at) < MOVE_COOLDOWN_MS);
+        moved.insert((unique_key.to_owned(), actor.to_owned()), now_ms);
+    }
+
+    /// Whether `moveActors` moved the object `actor` of `unique_key` here within
+    /// `MOVE_COOLDOWN_MS`.
+    pub(crate) fn actor_moved_recently(&self, unique_key: &str, actor: &str, now_ms: u64) -> bool {
+        self.moved
+            .borrow()
+            .get(&(unique_key.to_owned(), actor.to_owned()))
+            .is_some_and(|at| now_ms.saturating_sub(*at) < MOVE_COOLDOWN_MS)
     }
 
     /// Every service: the config's, in config order, then the dynamic ones.
@@ -1992,6 +2017,7 @@ impl Server {
             namespaces_by_unique_key: RefCell::new(namespaces_by_unique_key),
             worker_loaders: RefCell::new(WorkerLoaders::default()),
             cluster,
+            moved: RefCell::default(),
             factory,
         });
         let handle = Box::new(ServerHandle(Rc::downgrade(&server)));
@@ -2874,6 +2900,36 @@ impl ServerHandle {
         at_ms: u64,
     ) -> Box<crate::cluster::ResultTask> {
         self.register_actor_alarm_task(service_name, class_name, actor, name, at_ms)
+    }
+
+    /// A cluster peer's `noteActorsMoved`: `moveActors` moved `actors` of the namespace
+    /// `service_name`'s class `class_name` here, so this member's `moveActors` leaves them
+    /// alone for the cooldown.
+    pub(crate) fn note_peer_actors_moved(
+        &self,
+        service_name: &str,
+        class_name: &str,
+        actors: Vec<String>,
+    ) {
+        let Ok(server) = self.server() else {
+            return;
+        };
+        let Some(service) = server.graph().get(service_name) else {
+            return;
+        };
+        let Some(worker) = service.as_worker() else {
+            return;
+        };
+        let Some(namespace) = worker.namespace(class_name) else {
+            return;
+        };
+        let Some(unique_key) = namespace.unique_key() else {
+            return;
+        };
+        let now_ms = ::cluster::now_ms();
+        for actor in actors {
+            server.note_actor_moved(unique_key, &actor, now_ms);
+        }
     }
 
     /// The debug port's `registerActorAlarm`.

@@ -950,6 +950,14 @@ pub mod ffi {
             name: &str,
             at_ms: u64,
         ) -> Result<()>;
+        /// Records on a cluster peer that `moveActors` moved `actors` of its namespace to it,
+        /// by `WorkerdDebugPort.noteActorsMoved`.
+        async fn rpc_client_note_actors_moved(
+            session: &RpcClient,
+            service: &str,
+            class_name: &str,
+            actors: Vec<String>,
+        ) -> Result<()>;
         /// Sends a custom event (a trace, a JS RPC session, a tail stream, a UDP flow) to the
         /// peer's `WorkerdBootstrap`.
         async fn rpc_client_custom_event(
@@ -1279,6 +1287,7 @@ pub mod ffi {
             service_name: String,
             share: f32,
             address: String,
+            by_heat: bool,
         ) -> Result<Box<MoveActorsTask>>;
         async fn move_actors_task_run(task: Box<MoveActorsTask>) -> Result<MoveActorsOutcome>;
 
@@ -1425,6 +1434,13 @@ pub mod ffi {
             name: &str,
             at_ms: u64,
         ) -> Box<ResultTask>;
+        /// A cluster peer's `noteActorsMoved`.
+        fn note_peer_actors_moved(
+            self: &ServerHandle,
+            service_name: &str,
+            class_name: &str,
+            actors: Vec<String>,
+        );
         /// A session a cluster peer has open here (`ClusterNode`).
         type PeerSession;
 

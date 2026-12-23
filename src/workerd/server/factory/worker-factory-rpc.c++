@@ -563,7 +563,7 @@ kj::Promise<void> WorkerdAdminImpl::moveActors(MoveActorsContext context) {
   auto params = context.getParams();
   auto outcome = co_await move_actors_task_run(move_actors_task_new(*server,
       kj::StringPtr(params.getServiceName()).as<kj_rs::RustCopyUncheckedUtf8>(), params.getShare(),
-      kj::StringPtr(params.getAddress()).as<kj_rs::RustCopyUncheckedUtf8>()));
+      kj::StringPtr(params.getAddress()).as<kj_rs::RustCopyUncheckedUtf8>(), params.getByHeat()));
   auto result = context.getResults().initResult();
   switch (outcome.status) {
     case MOVE_MOVED:
@@ -659,6 +659,17 @@ class ClusterPeerPortImpl final: public rpc::WorkerdDebugPort::Server {
     return result_task_run(server->register_peer_actor_alarm(toRust(params.getService()),
         toRust(params.getClassName()), toRust(params.getActorId()), toRust(params.getName()),
         params.getAtMs()));
+  }
+
+  kj::Promise<void> noteActorsMoved(NoteActorsMovedContext context) override {
+    auto params = context.getParams();
+    ::rust::Vec<::rust::String> actors;
+    for (auto id: params.getActorIds()) {
+      actors.push_back(toRustString(kj::str(id)));
+    }
+    server->note_peer_actors_moved(toRust(params.getService()), toRust(params.getClassName()),
+        kj::mv(actors));
+    return kj::READY_NOW;
   }
 
  private:
@@ -860,6 +871,22 @@ kj::Promise<void> rpc_client_register_actor_alarm(const RpcClient& session,
   request.setActorId(kj::str(actorId));
   request.setName(kj::str(name));
   request.setAtMs(atMs);
+  co_await request.send();
+}
+
+kj::Promise<void> rpc_client_note_actors_moved(const RpcClient& session,
+    ::rust::Str service,
+    ::rust::Str className,
+    ::rust::Vec<::rust::String> actorIds) {
+  auto& impl = session.getImpl();
+  auto peer = impl.session->bootstrap.castAs<rpc::WorkerdDebugPort>();
+  auto request = peer.noteActorsMovedRequest();
+  request.setService(kj::str(service));
+  request.setClassName(kj::str(className));
+  auto list = request.initActorIds(actorIds.size());
+  for (auto i: kj::indices(actorIds)) {
+    list.set(i, kj::str(actorIds[i]));
+  }
   co_await request.send();
 }
 

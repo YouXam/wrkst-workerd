@@ -132,6 +132,12 @@ interface WorkerdAdmin {
   # request and this instance does not claim it again. A `share` below 1 leaves at least one
   # object here. `unavailable` answers an address with no live, non-draining member that holds
   # every one of the Worker's clustered namespaces.
-  moveActors @5 (serviceName :Text, share :Float32, address :Text)
+  #
+  # With `byHeat` true, `share` is a fraction of the instance's total request heat for the
+  # Worker's clustered namespaces: the hottest objects are moved until their summed heat
+  # reaches it (at least one object when `share` is above 0 and there is any heat), instead of
+  # a fraction of the object count. An object moved by `moveActors` is not selected again by
+  # `moveActors` for 60 seconds, on the instance that moved it and on the one that received it.
+  moveActors @5 (serviceName :Text, share :Float32, address :Text, byHeat :Bool)
       -> (result :MoveActorsResult);
 }

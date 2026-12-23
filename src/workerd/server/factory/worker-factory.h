@@ -552,6 +552,12 @@ kj::Promise<void> rpc_client_register_actor_alarm(const RpcClient& session,
     ::rust::Str actorId,
     ::rust::Str name,
     uint64_t atMs);
+// Records on a cluster peer that `moveActors` moved `actorIds` of its namespace `service`,
+// `className` there.
+kj::Promise<void> rpc_client_note_actors_moved(const RpcClient& session,
+    ::rust::Str service,
+    ::rust::Str className,
+    ::rust::Vec<::rust::String> actorIds);
 kj::Promise<rust::worker::CustomEventResult> rpc_client_custom_event(const RpcClient& client,
     kj::Own<WorkerInterface::CustomEvent> event,
     kj::Maybe<::rust::Str> cfBlobJson);

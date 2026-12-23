@@ -1174,4 +1174,9 @@ interface WorkerdDebugPort {
       -> ();
   # Schedules and durably indexes an alarm for a Durable Object being handed to this instance,
   # before the old leader clears its own. Fails when the class is not there or cannot serve it.
+
+  noteActorsMoved @4 (service :Text, className :Text, actorIds :List(Text))
+      -> ();
+  # Records that `moveActors` moved these actors to this instance, so its own `moveActors`
+  # leaves them alone for its cooldown.
 }
