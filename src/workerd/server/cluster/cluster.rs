@@ -242,6 +242,24 @@ impl Cluster {
         self.registry.advertises(node, namespace, now_ms)
     }
 
+    /// Whether `node` is live and advertises `namespace` (its hash) now: from
+    /// the last listing when it shows `node` so, else from `node`'s record read
+    /// now, which the listing may predate (a node that has just joined or
+    /// published the namespace). A record found is kept in the listing.
+    pub async fn advertises_now(&self, node: &str, namespace: &str, now_ms: u64) -> bool {
+        if self.registry.advertises(node, namespace, now_ms) {
+            return true;
+        }
+        self.registry
+            .live_now(node, now_ms)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|record| {
+                record.expires_ms > now_ms && record.namespaces.iter().any(|ns| ns == namespace)
+            })
+    }
+
     /// The holder of `namespace` that `object` hashes to, other than
     /// `excluding`; none when there is none.
     pub fn holder_node(

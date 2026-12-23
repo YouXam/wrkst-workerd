@@ -292,6 +292,58 @@ export default {
         finally:
             first.process.send_signal(signal.SIGCONT)
 
+    def test_stale_listing_reaches_leader_that_joined_after_the_listing(self):
+        root = tempfile.mkdtemp(prefix="remote-routing-")
+        self.addCleanup(shutil.rmtree, root, True)
+        bucket = os.path.join(root, "bucket")
+        os.makedirs(bucket)
+        first = Node(root, "first", bucket)
+        caller = Node(root, "caller", bucket)
+        for node in (first, caller):
+            self.addCleanup(node.stop)
+        a_source = self.write_source(root, "counter-a.js", self.counter_source("A"))
+        b_source = self.write_source(root, "counter-b.js", self.counter_source("B"))
+        caller_source = self.write_source(root, "caller.js", self.caller_source())
+        for node in (first, caller):
+            node.ready()
+        self.add(first, f"do Counter stale-ns tenant/Route {a_source}")
+        self.add(
+            caller,
+            f"dobind tenant/RouteCaller {caller_source} DO tenant/Route Counter {first.address}",
+        )
+        # The caller resolves its binding and lists its peers with `first` advertising the
+        # namespace; its listing interval is 3000 ms / 4 = 750 ms.
+        self.assertEqual(request(first.port, "Route", "/?id=warm"), (200, "A:1"))
+        self.assertEqual(request(caller.port, "RouteCaller", "/?id=warm"), (200, "A:2"))
+        time.sleep(1.5)
+        # Freeze the caller's listing where it stands: a directory named `m` in the key tree
+        # makes every listing of `nodes/` fail, and a failed listing keeps the last one. The
+        # caller's snapshot has `first` and nobody else from here on.
+        poisoned = os.path.join(
+            bucket, "tree", "7631", "6e6f646573", "7a7a7a7a7a7a7a7a", "m"
+        )
+        os.makedirs(poisoned)
+        # A replica joins after the caller's listing: it holds the Worker and leads object x.
+        second = Node(root, "second", bucket)
+        self.addCleanup(second.stop)
+        second.ready()
+        self.add(second, f"do Counter stale-ns tenant/Route {b_source}")
+        self.assertEqual(request(second.port, "Route", "/?id=x"), (200, "B:1"))
+        # The caller has never listed `second`. With the bound member stopped, the request must
+        # still reach the leader its record names: `second`'s own record says it is live and
+        # holds the namespace.
+        first.process.send_signal(signal.SIGSTOP)
+        try:
+            elapsed, status, body = self.timed_request(caller.port, "RouteCaller", "/?id=x")
+            self.assertEqual(
+                (status, body),
+                (200, "B:2"),
+                f"request through the binding with a stale listing ({elapsed:.3f}s)",
+            )
+            self.assertLess(elapsed, 2.0, f"the request took {elapsed:.3f}s")
+        finally:
+            first.process.send_signal(signal.SIGCONT)
+
     def test_unclaimed_objects_through_binding_spread_over_holders(self):
         _, first, second, caller = self.setup_cluster()
         # Let the caller's membership listing see both holders of the namespace.

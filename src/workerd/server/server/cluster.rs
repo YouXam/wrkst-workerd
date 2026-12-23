@@ -116,6 +116,7 @@ pub struct ClusterNode {
 }
 
 /// One remote binding's cached route: the node at `read_ms`.
+#[derive(Clone)]
 struct RemoteRoute {
     node: String,
     read_ms: u64,
@@ -960,22 +961,24 @@ impl ClusterNode {
     /// Where a request for `actor` of the namespace `unique_key` through a remote binding
     /// should go: the node its leader record names while that node is live and advertises the
     /// namespace, else the live holder the object hashes to, so unclaimed objects spread over
-    /// the holders; none when the listing has neither. Cached for `REMOTE_ROUTE_REFRESH_MS`
-    /// while the node stays advertised, and forgotten on a `moved` answer or a failed
-    /// connection.
+    /// the holders; none when the listing has neither. A node the last listing does not show as
+    /// a holder has its record read now (`Cluster::advertises_now`): the listing may predate the
+    /// node's joining or publishing the namespace. Cached for `REMOTE_ROUTE_REFRESH_MS` while
+    /// the node stays advertised, and forgotten on a `moved` answer or a failed connection.
     pub async fn remote_route(&self, unique_key: &str, actor: &str) -> Option<(String, String)> {
         let now = cluster::now_ms();
         let hash = cluster::namespace_hash(unique_key);
         let key = (hash.clone(), actor.to_owned());
-        if let Some(route) = self.remote_routes.borrow().get(&key)
+        let cached = self.remote_routes.borrow().get(&key).cloned();
+        if let Some(route) = cached
             && now.saturating_sub(route.read_ms) < REMOTE_ROUTE_REFRESH_MS
-            && self.cluster.advertises(&route.node, &hash, now)
+            && self.cluster.advertises_now(&route.node, &hash, now).await
             && let Some(address) = self.cluster.address(&route.node, now)
         {
-            return Some((route.node.clone(), address));
+            return Some((route.node, address));
         }
         let leader = match self.cluster.leader_node(unique_key, actor).await {
-            Ok(Some(node)) if self.cluster.advertises(&node, &hash, now) => Some(node),
+            Ok(Some(node)) if self.cluster.advertises_now(&node, &hash, now).await => Some(node),
             _ => None,
         };
         let Some(node) = leader.or_else(|| {
