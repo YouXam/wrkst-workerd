@@ -676,3 +676,26 @@ fn open_time_work_excludes_keyed_calls() {
     waiter.join().unwrap();
 }
 
+#[test]
+fn a_commit_does_not_sync_while_holding_the_key_lock() {
+    block_on(async {
+        let dir = dir();
+        let store = Local::open(&dir, MIN_PART).unwrap();
+        let hook = store.hook();
+        let bucket = Bucket::new(store.clone(), "p");
+        bucket.put("k", b"one".to_vec(), &[]).await.unwrap();
+        let held: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (store2, held2) = (store.clone(), Arc::clone(&held));
+        hook.on_step(move |event| {
+            if store2.lock_held("k") {
+                held2.lock().unwrap().push(event.to_owned());
+            }
+        });
+        bucket.put("k", b"two".to_vec(), &[]).await.unwrap();
+        let held = held.lock().unwrap().clone();
+        assert!(
+            held.is_empty(),
+            "commit steps ran while holding the key lock: {held:?}"
+        );
+    });
+}

@@ -144,6 +144,8 @@ pub struct TestHook {
     /// How many file and directory syncs a write did.
     pub dir_syncs: AtomicUsize,
     pub file_syncs: AtomicUsize,
+    /// Called at each commit step, for tests that watch where steps run.
+    pub on_step: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
     /// Metadata files read while listing.
     pub listing_meta_reads: AtomicUsize,
 }
@@ -161,6 +163,12 @@ impl TestHook {
             .fail_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    pub fn on_step(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .on_step
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 }
 
@@ -200,6 +208,15 @@ impl LockFile {
     fn lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _held = self.acquire()?;
         f()
+    }
+
+    /// Whether this lock is free right now (for tests watching the lock's scope).
+    #[cfg(test)]
+    fn is_free(&self) -> bool {
+        let Ok(_process) = self.process.try_lock() else {
+            return false;
+        };
+        matches!(self.file.try_lock(), Ok(()))
     }
 }
 
@@ -642,14 +659,23 @@ impl Local {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(event.to_owned());
-            if self
+            let fail = self
                 .hook
                 .fail_at
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_deref()
-                .is_some_and(|pattern| event == pattern || event.starts_with(pattern))
+                .is_some_and(|pattern| event == pattern || event.starts_with(pattern));
+            if let Some(on_step) = self
+                .hook
+                .on_step
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
             {
+                on_step(event);
+            }
+            if fail {
                 return Err(Error::Io(std::io::Error::other(format!(
                     "injected crash at {event}"
                 ))));
@@ -683,19 +709,29 @@ impl Local {
         self.save_in(&self.root.join(dir), name, dir, body)
     }
 
-    /// `save` into the directory `dir` itself (which must exist), its commit steps recorded
-    /// under `label`.
-    fn save_in(&self, dir: &Path, name: &str, label: &str, body: &[u8]) -> Result<()> {
+    /// Writes `body` to a temporary file in `tmp/` and syncs it: the file half of `save_in`,
+    /// which needs no lock (nothing sees the file until it is renamed into place).
+    fn stage(&self, label: &str, body: &[u8]) -> Result<PathBuf> {
         let temp = self.path("tmp", &random());
-        {
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(body)?;
-            file.sync_all()?;
-        }
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(body)?;
+        file.sync_all()?;
         #[cfg(test)]
         self.hook.file_syncs.fetch_add(1, Ordering::Relaxed);
         self.step(&format!("before-publish:{label}"))?;
-        std::fs::rename(&temp, dir.join(name))?;
+        Ok(temp)
+    }
+
+    /// Renames `temp` into `dir/name`; the caller holds the lock that guards the name.
+    fn publish(temp: &Path, dir: &Path, name: &str) -> Result<()> {
+        std::fs::rename(temp, dir.join(name))?;
+        Ok(())
+    }
+
+    /// Syncs `dir` after a publish into it, and records it durable. Needs no lock: a later
+    /// publish into the same directory does not depend on this sync having happened first for
+    /// readers, and a crash before it loses only writes not yet acknowledged.
+    fn published(&self, dir: &Path, name: &str, label: &str) -> Result<()> {
         #[cfg(test)]
         self.hook.dir_syncs.fetch_add(1, Ordering::Relaxed);
         self.step(&format!("sync-dir:{label}"))?;
@@ -703,6 +739,14 @@ impl Local {
         std::fs::File::open(dir)?.sync_all()?;
         self.step(&format!("published:{label}/{name}"))?;
         Ok(())
+    }
+
+    /// `save` into the directory `dir` itself (which must exist), its commit steps recorded
+    /// under `label`.
+    fn save_in(&self, dir: &Path, name: &str, label: &str, body: &[u8]) -> Result<()> {
+        let temp = self.stage(label, body)?;
+        Self::publish(&temp, dir, name)?;
+        self.published(dir, name, label)
     }
 
     /// Writes `body` to a new blob, answering its ID.
@@ -765,9 +809,62 @@ impl Local {
         }
     }
 
-    /// Writes `blobs` at `key` if `guard` holds; otherwise drops them. The
-    /// caller holds the lock.
+    /// Writes `blobs` at `key` if `guard` holds; otherwise drops them. The staged file and
+    /// its sync happen without the lock, and the directory sync after the rename too: the lock
+    /// is held only to check the guard and rename into place.
     fn commit(
+        &self,
+        key: &str,
+        mut object: Object,
+        blobs: &[(String, u64)],
+        guard: Option<&Guard>,
+    ) -> Result<Option<Object>> {
+        object.version = Version::new(random());
+        object.modified_ms = super::now_ms();
+        let meta = Meta {
+            key: key.to_owned(),
+            object: object.clone(),
+            blobs: blobs.to_vec(),
+        };
+        let json = meta.to_json().to_string();
+        let temp = self.stage("objects", json.as_bytes())?;
+        let dir = self.key_dir(key);
+        let current = self.locked_key(key, || {
+            let current = self.meta(key)?;
+            let holds = match (guard, &current) {
+                (None, _) | (Some(Guard::Absent), None) => true,
+                (Some(Guard::Match(version)), Some(meta)) => *version == meta.object.version,
+                _ => false,
+            };
+            if !holds {
+                return Ok(None);
+            }
+            std::fs::create_dir_all(&dir)?;
+            Self::publish(&temp, &dir, "m")?;
+            Ok(Some(current))
+        });
+        let old = match current {
+            Ok(Some(old)) => old,
+            Ok(None) => {
+                let _ = std::fs::remove_file(&temp);
+                self.drop_blobs(blobs);
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e);
+            }
+        };
+        self.published(&dir, "m", "objects")?;
+        if let Some(old) = old {
+            self.drop_blobs(&old.blobs);
+        }
+        Ok(Some(object))
+    }
+
+    /// `commit` for a caller that holds `key`'s lock (`complete_locked`), which cannot take
+    /// the lock again.
+    fn commit_holding_lock(
         &self,
         key: &str,
         mut object: Object,
@@ -879,7 +976,7 @@ impl Local {
         };
         let blobs = vec![(blob, size)];
         let object = new_object(size, etag, headers, metadata);
-        let stored = self.locked_key(key, || self.commit(key, object, blobs, guard))?;
+        let stored = self.commit(key, object, &blobs, guard)?;
         Ok(stored.map(|o| Written {
             version: Some(o.version),
             etag: o.etag,
@@ -1255,7 +1352,7 @@ impl Local {
         let size = chosen.iter().map(|p| p.1).sum();
         let blobs = chosen.iter().map(|p| (p.2.clone(), p.1)).collect();
         let object = new_object(size, etag.clone(), &state.headers, &state.metadata);
-        let stored = self.commit(key, object, blobs, None)?;
+        let stored = self.commit_holding_lock(key, object, blobs, None)?;
         // The object now holds the chosen parts' blobs; the rest go.
         let mut state = state;
         state
@@ -1291,6 +1388,9 @@ impl Local {
     }
     pub fn clear_fail(&self) {
         self.hook.clear_fail();
+    }
+    fn lock_held(&self, key: &str) -> bool {
+        !self.stripe(key).is_free()
     }
     pub fn clear_events(&self) {
         self.hook
