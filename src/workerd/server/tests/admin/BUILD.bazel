@@ -57,6 +57,21 @@ wd_py_test(
 )
 
 wd_py_test(
+    name = "cluster-fsync-test",
+    srcs = ["cluster-fsync-test.py"],
+    args = [
+        "$(location //src/workerd/server:workerd)",
+        "$(location :admin-cli)",
+    ],
+    data = [
+        ":admin-cli",
+        "//src/workerd/server:workerd",
+    ],
+    size = "large",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+wd_py_test(
     name = "rseq-reexec-test",
     srcs = ["rseq-reexec-test.py"],
     args = [

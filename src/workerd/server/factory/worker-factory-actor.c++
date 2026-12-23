@@ -178,7 +178,12 @@ ActorStorage::Impl::Impl(const WorkerFactory& factory,
       sqliteDirectory(actors->replicated()
               ? kj::heap<ClusterDirectory>(vfsDirectory->clone(), *actors)
               : vfsDirectory->clone()),
-      vfs(*sqliteDirectory, {.sync = factory.getImpl().options->syncStorage}),
+      // A replicated namespace's local files are a cache of the bucket: a commit is durable
+      // once the bucket holds it, and a restarted node restores from the bucket rather than
+      // trusting what its predecessor left here (`Cluster::take_over`). Syncing them would
+      // stall every object on the event loop for nothing.
+      vfs(*sqliteDirectory,
+          {.sync = factory.getImpl().options->syncStorage && !actors->replicated()}),
       uniqueKey(kj::mv(uniqueKey)),
       alarmScheduler(kj::heap<AlarmScheduler>(kj::systemPreciseCalendarClock(),
           factory.getImpl().timer,
