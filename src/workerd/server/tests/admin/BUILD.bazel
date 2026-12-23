@@ -57,6 +57,19 @@ wd_py_test(
 )
 
 wd_py_test(
+    name = "sigpipe-test",
+    srcs = ["sigpipe-test.py"],
+    args = [
+        "$(location //src/workerd/server:workerd)",
+    ],
+    data = [
+        "//src/workerd/server:workerd",
+    ],
+    size = "large",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+wd_py_test(
     name = "cluster-listen-fd-test",
     srcs = ["cluster-listen-fd-test.py"],
     args = [

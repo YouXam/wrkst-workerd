@@ -62,6 +62,15 @@ pub fn main() -> ExitCode {
         || "workerd".to_owned(),
         |arg0| arg0.to_string_lossy().into_owned(),
     );
+    // KJ's UnixEventPort contract: every process running the event loop ignores SIGPIPE, so a
+    // write to a closed peer fails with EPIPE instead of killing the process. Rust's runtime
+    // sets it for a normal start, but `Command::exec` in the tcmalloc re-exec resets it to
+    // SIG_DFL before `execve`: when that re-exec cannot find the executable (a memfd runtime,
+    // as wrkstd embeds) the process carries on with the default disposition. Set it first thing.
+    if let Err(error) = kj_rs_io::ignore_sigpipe_once() {
+        eprintln!("{program_name}: failed to ignore SIGPIPE: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let executable = Executable::find();
     if executable.is_none() {

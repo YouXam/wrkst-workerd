@@ -565,6 +565,14 @@ kj::Own<kj::ConnectionReceiver> TokioLowLevelAsyncIoProvider::wrapListenSocketFd
 // =======================================================================================
 // TokioAsyncIoProvider
 
+TokioAsyncIoProvider::TokioAsyncIoProvider(kj::Timer &timer): timer(timer) {
+#if !_WIN32
+  // As TokioAsyncIoContext's constructor: a provider built without a context (the server's
+  // LoopIo) still ignores SIGPIPE before any of its sockets write.
+  ignore_sigpipe_once();
+#endif
+}
+
 // Both pipes are socket pairs: kj's in-memory pipes make a small write wait for a reader (see
 // async-io.h).
 kj::OneWayPipe TokioAsyncIoProvider::newOneWayPipe() {

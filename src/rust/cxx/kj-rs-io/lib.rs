@@ -111,6 +111,7 @@
 compile_error!("kj-rs-io supports Unix and Windows targets only");
 
 pub use error::exception_type;
+pub use ffi::ignore_sigpipe_once;
 pub use net::TokioAddress;
 pub use net::TokioListener;
 pub use net::wrap_listener;

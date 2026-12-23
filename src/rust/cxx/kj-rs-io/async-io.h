@@ -220,7 +220,7 @@ class TokioLowLevelAsyncIoProvider final: public kj::LowLevelAsyncIoProvider {
 // implementation.
 class TokioAsyncIoProvider final: public kj::AsyncIoProvider {
  public:
-  explicit TokioAsyncIoProvider(kj::Timer &timer): timer(timer) {}
+  explicit TokioAsyncIoProvider(kj::Timer &timer);
 
   kj::OneWayPipe newOneWayPipe() override;
   kj::TwoWayPipe newTwoWayPipe() override;
