@@ -222,6 +222,13 @@ impl Capture {
             return;
         }
         if wal.start == 0 || offset < wal.start {
+            // A transaction that changes a page it spilled rewrites its frames' headers after
+            // its commit frame, to fill in their checksums; the capture keeps pages, not
+            // checksums, and the frames are already committed.
+            let frame = (FRAME_HEADER + wal.page_size) as u64;
+            if data.len() == FRAME_HEADER && offset % frame == WAL_HEADER {
+                return;
+            }
             let why = format!("a WAL write to {file} at {offset}, before {}", wal.start);
             return self.lose(why);
         }
