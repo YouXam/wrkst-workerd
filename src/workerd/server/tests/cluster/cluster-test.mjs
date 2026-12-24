@@ -784,6 +784,7 @@ class FileBucket {
   async bytes(key) {
     const object = await this.#meta(`v1/${key}`);
     if (object === null) return null;
+    if (object.inline !== undefined) return Buffer.from(object.inline, 'base64');
     const blobs = object.blobs.map(([id]) => readFile(join(this.#dir, 'blobs', id)));
     return Buffer.concat(await Promise.all(blobs));
   }
@@ -797,8 +798,10 @@ class FileBucket {
   async put(key, body) {
     const id = randomBytes(16).toString('hex');
     const bytes = Buffer.from(body);
-    await mkdir(join(this.#dir, 'blobs'), { recursive: true });
-    await writeFile(join(this.#dir, 'blobs', id), bytes);
+    if (bytes.length > 4096) {
+      await mkdir(join(this.#dir, 'blobs'), { recursive: true });
+      await writeFile(join(this.#dir, 'blobs', id), bytes);
+    }
     const object = {
       key: `v1/${key}`,
       size: bytes.length,
@@ -807,7 +810,9 @@ class FileBucket {
       modified: Date.now(),
       headers: {},
       metadata: [],
-      blobs: [[id, bytes.length]],
+      ...(bytes.length <= 4096
+        ? { blobs: [], inline: bytes.toString('base64') }
+        : { blobs: [[id, bytes.length]] }),
     };
     const path = treePath(this.#dir, `v1/${key}`);
     await mkdir(dirname(path), { recursive: true });

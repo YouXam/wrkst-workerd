@@ -84,6 +84,9 @@ struct Meta {
     object: Object,
     /// Its bytes: blobs and their sizes, in order.
     blobs: Vec<(String, u64)>,
+    /// A small object's bytes, base64, kept in the metadata file so a write needs no blob file
+    /// and no blob directory sync.
+    inline: Option<String>,
 }
 
 /// A part of an upload: its `ETag`, size and blob.
@@ -98,8 +101,17 @@ struct Upload {
 }
 
 /// The object files a read's body streams: each opened and seeked, and how
-/// many bytes of it are left.
+/// many bytes of it is left.
 type Blobs = Vec<(std::fs::File, u64)>;
+
+/// An object's bytes, either inline in its metadata file or in blobs.
+enum Contents {
+    Inline(Vec<u8>),
+    Files(Blobs),
+}
+
+/// The largest body kept inline in an object's metadata file.
+const INLINE_MAX: u64 = 4096;
 
 /// The blocks a copy or a body stream moves at a time.
 const BLOCK: usize = 64 << 10;
@@ -272,11 +284,15 @@ fn text(json: &Json, name: &str) -> String {
 impl Meta {
     fn to_json(&self) -> Json {
         let o = &self.object;
-        json!({
+        let mut json = json!({
             "key": self.key, "size": o.size, "etag": o.etag, "version": o.version.as_str(),
             "modified": o.modified_ms, "headers": headers_json(&o.headers),
             "metadata": o.metadata, "blobs": self.blobs,
-        })
+        });
+        if let Some(inline) = &self.inline {
+            json["inline"] = Json::String(inline.clone());
+        }
+        json
     }
 
     fn of(json: &Json) -> Option<Self> {
@@ -292,6 +308,7 @@ impl Meta {
                 range: None,
             },
             blobs: serde_json::from_value(json["blobs"].clone()).ok()?,
+            inline: json["inline"].as_str().map(str::to_owned),
         })
     }
 }
@@ -817,6 +834,7 @@ impl Local {
         key: &str,
         mut object: Object,
         blobs: &[(String, u64)],
+        inline: Option<String>,
         guard: Option<&Guard>,
     ) -> Result<Option<Object>> {
         object.version = Version::new(random());
@@ -825,6 +843,7 @@ impl Local {
             key: key.to_owned(),
             object: object.clone(),
             blobs: blobs.to_vec(),
+            inline,
         };
         let json = meta.to_json().to_string();
         let temp = self.stage("objects", json.as_bytes())?;
@@ -887,6 +906,7 @@ impl Local {
             key: key.to_owned(),
             object: object.clone(),
             blobs,
+            inline: None,
         };
         let json = meta.to_json().to_string();
         let dir = self.key_dir(key);
@@ -914,7 +934,7 @@ impl Local {
     /// write that replaces the object meanwhile doesn't change what they hold.
     /// A blob gone is most likely an object rewritten since its file was
     /// read; reading it again finds the new one.
-    fn snapshot(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Blobs)>> {
+    fn snapshot(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Contents)>> {
         let gone = |r: &Result<_>| matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound);
         let mut read = self.open_blobs(key, range);
         for _ in 0..2 {
@@ -927,9 +947,13 @@ impl Local {
     }
 
     /// Opens the blobs of `key` in `range`: one try of `snapshot`.
-    fn open_blobs(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Blobs)>> {
+    fn open_blobs(&self, key: &str, range: Option<Range>) -> Result<Option<(Object, Contents)>> {
+        use base64::Engine;
         let Some(Meta {
-            mut object, blobs, ..
+            mut object,
+            blobs,
+            inline,
+            ..
         }) = self.meta(key)?
         else {
             return Ok(None);
@@ -941,6 +965,14 @@ impl Local {
                 .ok_or_else(|| refused(format!("GET {key}"), 416, "InvalidRange"))?,
         };
         object.range = range.map(|_| (offset, length));
+        let (start, end) = (offset as usize, (offset + length) as usize);
+        if let Some(inline) = inline {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(inline)
+                .map_err(|e| Error::Io(std::io::Error::other(format!("inline body: {e}"))))?;
+            let slice = bytes.get(start..end).unwrap_or_default().to_vec();
+            return Ok(Some((object, Contents::Inline(slice))));
+        }
         let (mut files, mut at, end) = (Vec::new(), 0, offset + length);
         for (id, size) in blobs {
             let (from, to) = (offset.max(at), end.min(at + size));
@@ -951,7 +983,7 @@ impl Local {
             }
             at += size;
         }
-        Ok(Some((object, files)))
+        Ok(Some((object, Contents::Files(files))))
     }
 
     /// `write` on the blocking pool: hashes and copies the body to a new blob,
@@ -964,19 +996,35 @@ impl Local {
         headers: &Headers,
         metadata: &[(String, String)],
     ) -> Result<Option<Written>> {
-        let (blob, etag, size) = match body {
+        use base64::Engine;
+        let (inline, blob, etag, size) = match body {
             Payload::Bytes(bytes) => {
-                let id = self.put_blob(&bytes)?;
-                (id, hex(&md5(&bytes)), bytes.len() as u64)
+                let etag = hex(&md5(&bytes));
+                let size = bytes.len() as u64;
+                if size <= INLINE_MAX {
+                    let inline = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    (Some(inline), None, etag, size)
+                } else {
+                    (None, Some(self.put_blob(&bytes)?), etag, size)
+                }
             }
             Payload::File(path) => {
-                let (id, digest, size) = self.put_blob_file(&path)?;
-                (id, hex(&digest), size)
+                let len = std::fs::metadata(&path)?.len();
+                if len <= INLINE_MAX {
+                    let bytes = std::fs::read(&path)?;
+                    let etag = hex(&md5(&bytes));
+                    let size = bytes.len() as u64;
+                    let inline = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    (Some(inline), None, etag, size)
+                } else {
+                    let (id, digest, size) = self.put_blob_file(&path)?;
+                    (None, Some(id), hex(&digest), size)
+                }
             }
         };
-        let blobs = vec![(blob, size)];
+        let blobs = blob.map(|b| (b, size)).into_iter().collect::<Vec<_>>();
         let object = new_object(size, etag, headers, metadata);
-        let stored = self.commit(key, object, &blobs, guard)?;
+        let stored = self.commit(key, object, &blobs, inline, guard)?;
         Ok(stored.map(|o| Written {
             version: Some(o.version),
             etag: o.etag,
@@ -1065,20 +1113,47 @@ fn next_chunk(files: &mut VecDeque<(std::fs::File, u64)>) -> Option<Result<Bytes
     Some(Ok(Bytes::from(chunk)))
 }
 
+/// An inline body's bytes, or its files', as a queue of chunks.
+enum Chunked {
+    Inline(VecDeque<u8>),
+    Files(VecDeque<(std::fs::File, u64)>),
+}
+
+impl Chunked {
+    fn next(&mut self) -> Option<Result<Bytes>> {
+        match self {
+            Self::Inline(bytes) => {
+                if bytes.is_empty() {
+                    return None;
+                }
+                let n = bytes.len().min(BLOCK);
+                let chunk: Vec<u8> = bytes.drain(..n).collect();
+                Some(Ok(Bytes::from(chunk)))
+            }
+            Self::Files(files) => next_chunk(files),
+        }
+    }
+}
+
 /// The chunks of each file's bytes, from where it is, in turn. With a
 /// runtime, a blocking task reads them, so the disk does not hold the event
 /// loop; without one (the single-threaded tests), the body reads in its poll.
-fn chunks(files: Blobs) -> Body {
+fn chunks(contents: Contents) -> Body {
+    let chunked = match contents {
+        Contents::Inline(bytes) => Chunked::Inline(bytes.into_iter().collect()),
+        Contents::Files(files) => Chunked::Files(files.into()),
+    };
     if tokio::runtime::Handle::try_current().is_err() {
-        let read = |mut files: VecDeque<_>| async move {
-            next_chunk(&mut files).map(|chunk| (chunk, files))
+        let read = |mut chunked: Chunked| async move {
+            let chunk = chunked.next();
+            chunk.map(|chunk| (chunk, chunked))
         };
-        return futures::stream::unfold(files.into_iter().collect(), read).boxed_local();
+        return futures::stream::unfold(chunked, read).boxed_local();
     }
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes>>(AHEAD);
     tokio::task::spawn_blocking(move || {
-        let mut files: VecDeque<_> = files.into();
-        while let Some(chunk) = next_chunk(&mut files) {
+        let mut chunked = chunked;
+        while let Some(chunk) = chunked.next() {
             let failed = chunk.is_err();
             if sender.blocking_send(chunk).is_err() || failed {
                 return;
@@ -1091,15 +1166,20 @@ fn chunks(files: Blobs) -> Body {
     .boxed_local()
 }
 
-/// Writes `files`' bytes, from where each is, into `out`.
-fn copy_files(files: Blobs, out: &mut impl Write) -> Result<()> {
-    let mut buf = vec![0; BLOCK];
-    for (mut file, mut left) in files {
-        while left > 0 {
-            let n = usize::try_from(left).map_or(BLOCK, |n| n.min(BLOCK));
-            file.read_exact(&mut buf[..n])?;
-            out.write_all(&buf[..n])?;
-            left -= n as u64;
+/// Writes `contents`' bytes, from where each is, into `out`.
+fn copy_files(contents: Contents, out: &mut impl Write) -> Result<()> {
+    match contents {
+        Contents::Inline(bytes) => out.write_all(&bytes)?,
+        Contents::Files(files) => {
+            let mut buf = vec![0; BLOCK];
+            for (mut file, mut left) in files {
+                while left > 0 {
+                    let n = usize::try_from(left).map_or(BLOCK, |n| n.min(BLOCK));
+                    file.read_exact(&mut buf[..n])?;
+                    out.write_all(&buf[..n])?;
+                    left -= n as u64;
+                }
+            }
         }
     }
     Ok(())

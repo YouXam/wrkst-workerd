@@ -1163,6 +1163,9 @@ export default {{
                 continue
             if meta.get("key") != key:
                 continue
+            inline = meta.get("inline")
+            if inline is not None:
+                return base64.b64decode(inline)
             blobs = meta.get("blobs") or []
             if not blobs:
                 return b""

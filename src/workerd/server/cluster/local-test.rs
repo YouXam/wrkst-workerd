@@ -62,10 +62,164 @@ fn keys_a_file_tree_cannot_hold_and_a_reopened_store() {
         let keys: Vec<_> = bucket.list("").await.unwrap();
         let keys: Vec<_> = keys.into_iter().map(|e| e.key).collect();
         assert_eq!(keys, ["", "../x", "/a//b", "a/b"]);
-        // Only live blobs remain: one per object, none in `tmp`.
+        // Small payloads are inline in the metadata: no blobs, none in `tmp`.
         let count = |d: &str| std::fs::read_dir(dir.join(d)).unwrap().count();
-        assert_eq!((count("blobs"), count("tmp")), (4, 0));
+        assert_eq!((count("blobs"), count("tmp")), (0, 0));
     });
+}
+
+#[test]
+fn a_small_payload_is_inline_in_metadata_and_a_write_syncs_only_the_metadata() {
+    block_on(async {
+        let dir = dir();
+        let store = Local::open(&dir, MIN_PART).unwrap();
+        let hook = store.hook();
+        let bucket = Bucket::new(store, "p");
+        hook.events.lock().unwrap().clear();
+        let hook0 = (
+            hook.file_syncs.load(Ordering::Relaxed),
+            hook.dir_syncs.load(Ordering::Relaxed),
+        );
+        bucket.put("k", b"small".to_vec(), &[]).await.unwrap();
+        let events = hook.events.lock().unwrap().clone();
+        let fsyncs = (
+            hook.file_syncs.load(Ordering::Relaxed) - hook0.0,
+            hook.dir_syncs.load(Ordering::Relaxed) - hook0.1,
+        );
+        assert_eq!(fsyncs, (1, 1), "one file sync and one dir sync: {events:?}");
+        assert!(
+            !events.iter().any(|e| e.contains("blobs")),
+            "no blob written: {events:?}"
+        );
+        assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 0);
+        let meta = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(store_meta_path(&dir, "p/k")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["inline"].as_str(), Some("c21hbGw="));
+        assert_eq!(meta["blobs"].as_array().unwrap().len(), 0);
+        let (body, _) = bucket.get("k").await.unwrap().unwrap();
+        assert_eq!(body, b"small");
+        // A range reads within the inline bytes.
+        let (_, range) = bucket
+            .read(
+                "k",
+                Some(Range::From {
+                    offset: 1,
+                    length: Some(3),
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let range: Vec<u8> = range
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(range, b"mal");
+    });
+}
+
+#[test]
+fn a_store_reads_inline_and_blob_entries_and_keeps_both() {
+    block_on(async {
+        let dir = dir();
+        {
+            let bucket = local(&dir, 1);
+            // Inline.
+            bucket.put("small", b"tiny".to_vec(), &[]).await.unwrap();
+            // Blob-backed, written by a small multipart (parts stay blobs).
+            let upload = bucket
+                .begin("parted", &Headers::default(), &[])
+                .await
+                .unwrap();
+            let p1 = bucket
+                .part("parted", &upload, 1, "ab".into())
+                .await
+                .unwrap();
+            let p2 = bucket
+                .part("parted", &upload, 2, "cd".into())
+                .await
+                .unwrap();
+            bucket
+                .complete("parted", &upload, &[(1, p1), (2, p2)])
+                .await
+                .unwrap();
+            // A blob-backed entry with metadata that has no `inline` field at all.
+            let legacy_meta = serde_json::json!({
+                "key": "p/legacy", "size": 3, "etag": "x", "version": "v1",
+                "modified": 1, "headers": {}, "metadata": [], "blobs": [["deadbeef", 3]],
+            });
+            let mut key_dir = dir.join("tree");
+            for segment in Local::segments("p/legacy") {
+                key_dir.push(segment);
+            }
+            std::fs::create_dir_all(&key_dir).unwrap();
+            std::fs::write(dir.join("blobs").join("deadbeef"), b"old").unwrap();
+            std::fs::write(key_dir.join("m"), serde_json::to_vec(&legacy_meta).unwrap()).unwrap();
+        }
+        let bucket = local(&dir, 1);
+        assert_eq!(bucket.get("small").await.unwrap().unwrap().0, b"tiny");
+        assert_eq!(bucket.get("parted").await.unwrap().unwrap().0, b"abcd");
+        assert_eq!(bucket.get("legacy").await.unwrap().unwrap().0, b"old");
+        // The legacy entry keeps its blob; the inline one has none.
+        let blobs = std::fs::read_dir(dir.join("blobs")).unwrap().count();
+        assert_eq!(blobs, 3);
+    });
+}
+
+#[test]
+fn a_small_write_crashes_at_each_step_keep_the_last_acknowledged_version() {
+    block_on(async {
+        let dir = dir();
+        let store = Local::open(&dir, MIN_PART).unwrap();
+        let hook = store.hook();
+        let bucket = Bucket::new(store, "p");
+        bucket.put("k", b"one".to_vec(), &[]).await.unwrap();
+        // Failing before the rename leaves the previous version in place.
+        hook.fail_at("before-publish:objects");
+        assert!(bucket.put("k", b"two".to_vec(), &[]).await.is_err());
+        hook.clear_fail();
+        assert_eq!(bucket.get("k").await.unwrap().unwrap().0, b"one");
+        assert_eq!(
+            local(&dir, MIN_PART).get("k").await.unwrap().unwrap().0,
+            b"one"
+        );
+        // Failing after the rename: the write is not acknowledged, and a reader (and a
+        // reopened store) sees either the old version or the whole new one, never truncation.
+        for step in ["sync-dir:objects", "published:objects/m"] {
+            hook.fail_at(step);
+            assert!(
+                bucket.put("k", b"two".to_vec(), &[]).await.is_err(),
+                "{step}"
+            );
+            hook.clear_fail();
+            let seen = bucket.get("k").await.unwrap().unwrap().0;
+            assert!(seen == b"one" || seen == b"two", "{step}: {seen:?}");
+            assert_eq!(
+                local(&dir, MIN_PART).get("k").await.unwrap().unwrap().0,
+                seen
+            );
+            bucket.put("k", b"one".to_vec(), &[]).await.unwrap();
+        }
+        bucket.put("k", b"two".to_vec(), &[]).await.unwrap();
+        assert_eq!(
+            local(&dir, MIN_PART).get("k").await.unwrap().unwrap().0,
+            b"two"
+        );
+    });
+}
+
+/// The metadata file of `key` in a store at `dir`.
+fn store_meta_path(dir: &Path, key: &str) -> PathBuf {
+    let mut path = dir.join("tree");
+    for segment in Local::segments(key) {
+        path.push(segment);
+    }
+    path.join("m")
 }
 
 #[test]
@@ -102,9 +256,9 @@ fn a_smaller_least_part_and_parts_dropped() {
             .collect::<Vec<_>>()
             .concat();
         assert_eq!(body, b"bc");
-        // A rewrite drops them both.
+        // A rewrite drops them both; a small payload is inline, so no blob replaces them.
         bucket.put("k", b"x".to_vec(), &[]).await.unwrap();
-        assert_eq!(count("blobs"), 1);
+        assert_eq!(count("blobs"), 0);
     });
 }
 
@@ -253,7 +407,8 @@ fn a_write_syncs_its_blob_before_publishing_metadata_and_drops_old_blobs_after()
         let store = Local::open(&dir, MIN_PART).unwrap();
         let hook = store.hook();
         let bucket = Bucket::new(store, "p");
-        bucket.put("k", b"one".to_vec(), &[]).await.unwrap();
+        let large = |fill: u8| vec![fill; (INLINE_MAX + 1) as usize];
+        bucket.put("k", large(b'1'), &[]).await.unwrap();
         let old_blob = std::fs::read_dir(dir.join("blobs"))
             .unwrap()
             .next()
@@ -263,7 +418,7 @@ fn a_write_syncs_its_blob_before_publishing_metadata_and_drops_old_blobs_after()
             .to_string_lossy()
             .into_owned();
         hook.events.lock().unwrap().clear();
-        bucket.put("k", b"two".to_vec(), &[]).await.unwrap();
+        bucket.put("k", large(b'2'), &[]).await.unwrap();
         let events = hook.events.lock().unwrap().clone();
         let blob_published = events
             .iter()
@@ -299,7 +454,7 @@ fn a_write_syncs_its_blob_before_publishing_metadata_and_drops_old_blobs_after()
         drop(bucket);
         assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 1);
         let reopened = local(&dir, MIN_PART);
-        assert_eq!(reopened.get("k").await.unwrap().unwrap().0, b"two");
+        assert_eq!(reopened.get("k").await.unwrap().unwrap().0, large(b'2'));
     });
 }
 
