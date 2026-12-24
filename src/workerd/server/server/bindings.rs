@@ -47,6 +47,16 @@ pub struct Designator {
     /// The prefix of the errors the link stage reports for this channel:
     /// `Worker "<worker>"'s binding "<binding>"`.
     pub error_context: String,
+    /// Batched trace delivery for an entry of a Worker's `tails`; none for one sent per event.
+    pub tail_batch: Option<TailBatch>,
+}
+
+/// One buffered tail target's batching parameters: traces are sent `max_traces` at a time, or
+/// once the oldest waited `max_delay_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailBatch {
+    pub max_traces: u32,
+    pub max_delay_ms: u32,
 }
 
 impl Designator {
@@ -79,12 +89,26 @@ impl Designator {
                 None
             }
         };
+        let tail_batch = {
+            let batch = reader.get_tail_batch();
+            batch.get_enabled().then(|| TailBatch {
+                max_traces: match batch.get_max_traces() {
+                    0 => 64,
+                    n => n,
+                },
+                max_delay_ms: match batch.get_max_delay_ms() {
+                    0 => 100,
+                    n => n,
+                },
+            })
+        };
         Ok(Self {
             service,
             entrypoint,
             props_json,
             cluster_address,
             error_context,
+            tail_batch,
         })
     }
 }

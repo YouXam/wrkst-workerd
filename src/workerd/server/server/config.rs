@@ -2166,9 +2166,16 @@ impl Server {
 
         let storage_path = self.storage_path(name, pending.storage.as_deref());
 
-        let tail = |designator: &Designator| self.tail(name, designator, report);
+        let tail = |designator: &Designator| {
+            self.tail(name, designator, report)
+                .map(|channel| (channel, designator.tail_batch))
+        };
         let mut tails: Vec<_> = pending.tails.iter().filter_map(tail).collect();
-        let mut streaming_tails: Vec<_> = pending.streaming_tails.iter().filter_map(tail).collect();
+        let mut streaming_tails: Vec<_> = pending
+            .streaming_tails
+            .iter()
+            .filter_map(|designator| self.tail(name, designator, report))
+            .collect();
         // Without tail workers, the tails are only looked up, for their config errors.
         if !self.factory.tail_workers() {
             tails.clear();

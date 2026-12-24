@@ -6723,7 +6723,318 @@ KJ_TEST("Server: tail workers") {
   )"_blockquote);
 }
 
+KJ_TEST("Server: batched tail delivery") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(req, env, ctx) {
+                `    console.log(new URL(req.url).pathname);
+                `    return new Response("OK");
+                `  }
+                `}
+            )
+          ],
+          tails = [
+            ( name = "tail", tailBatch = (enabled = true, maxTraces = 3, maxDelayMs = 1000) )
+          ],
+        )
+      ),
+      ( name = "tail",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async tail(req, env, ctx) {
+                `    await fetch("http://tail", {
+                `      method: "POST",
+                `      body: req.map(e => e.logs[0].message).join(",")
+                `    });
+                `  }
+                `}
+            )
+          ],
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main", address = "test-addr", service = "hello" )
+    ]
+  ))"_kj);
+
+  test.start();
+  for (uint i = 0; i < 3; ++i) {
+    auto conn = test.connect("test-addr");
+    conn.sendHttpGet(kj::str("/", i));
+    conn.recvHttp200("OK");
+  }
+  // The third trace completes the batch of 3, which is sent at once.
+  auto subreq = test.receiveInternetSubrequest("tail");
+  subreq.recv(R"(
+    POST / HTTP/1.1
+    Content-Length: 8
+    Host: tail
+    Content-Type: text/plain;charset=UTF-8
+
+    /0,/1,/2)"_blockquote);
+  subreq.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+}
+
+KJ_TEST("Server: a batched tail receives a partial batch after maxDelayMs") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(req, env, ctx) {
+                `    console.log("one");
+                `    return new Response("OK");
+                `  }
+                `}
+            )
+          ],
+          tails = [
+            ( name = "tail", tailBatch = (enabled = true, maxTraces = 64, maxDelayMs = 5000) )
+          ],
+        )
+      ),
+      ( name = "tail",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async tail(req, env, ctx) {
+                `    await fetch("http://tail", { method: "POST", body: String(req.length) });
+                `  }
+                `}
+            )
+          ],
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main", address = "test-addr", service = "hello" )
+    ]
+  ))"_kj);
+
+  test.start();
+  auto conn = test.connect("test-addr");
+  conn.sendHttpGet("/");
+  conn.recvHttp200("OK");
+  // Not sent before the delay ends.
+  KJ_EXPECT(!test.server.accept("tail").poll(test.ws));
+  test.wait(4);
+  KJ_EXPECT(!test.server.accept("tail").poll(test.ws));
+  test.wait(1);
+  auto subreq = test.receiveInternetSubrequest("tail");
+  subreq.recv(R"(
+    POST / HTTP/1.1
+    Content-Length: 1
+    Host: tail
+    Content-Type: text/plain;charset=UTF-8
+
+    1)"_blockquote);
+  subreq.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+}
+
+KJ_TEST("Server: drain flushes a batched tail") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(req, env, ctx) {
+                `    console.log("one");
+                `    return new Response("OK");
+                `  }
+                `}
+            )
+          ],
+          tails = [
+            ( name = "tail", tailBatch = (enabled = true, maxTraces = 64, maxDelayMs = 1000000) )
+          ],
+        )
+      ),
+      ( name = "tail",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async tail(req, env, ctx) {
+                `    await fetch("http://tail", { method: "POST", body: String(req.length) });
+                `  }
+                `}
+            )
+          ],
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main", address = "test-addr", service = "hello" )
+    ]
+  ))"_kj);
+
+  auto drain = kj::newPromiseAndFulfiller<void>();
+  test.start(kj::mv(drain.promise));
+  auto conn = test.connect("test-addr");
+  conn.sendHttpGet("/");
+  conn.recvHttp200("OK");
+
+  drain.fulfiller->fulfill();
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+  // The drain flushes the partial batch without waiting out its delay.
+  auto subreq = test.receiveInternetSubrequest("tail");
+  subreq.recv(R"(
+    POST / HTTP/1.1
+    Content-Length: 1
+    Host: tail
+    Content-Type: text/plain;charset=UTF-8
+
+    1)"_blockquote);
+  subreq.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
+KJ_TEST("Server: two batched tails batch independently") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(req, env, ctx) {
+                `    console.log(new URL(req.url).pathname);
+                `    return new Response("OK");
+                `  }
+                `}
+            )
+          ],
+          tails = [
+            ( name = "tail", tailBatch = (enabled = true, maxTraces = 2, maxDelayMs = 1000000) ),
+            ( name = "tail2", tailBatch = (enabled = true, maxTraces = 4, maxDelayMs = 1000000) ),
+          ],
+        )
+      ),
+      ( name = "tail",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async tail(req, env, ctx) {
+                `    await fetch("http://tail", {
+                `      method: "POST",
+                `      body: req.map(e => e.logs[0].message).join(",")
+                `    });
+                `  }
+                `}
+            )
+          ],
+        )
+      ),
+      ( name = "tail2",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async tail(req, env, ctx) {
+                `    await fetch("http://tail2", {
+                `      method: "POST",
+                `      body: req.map(e => e.logs[0].message).join(",")
+                `    });
+                `  }
+                `}
+            )
+          ],
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main", address = "test-addr", service = "hello" )
+    ]
+  ))"_kj);
+
+  test.start();
+  for (uint i = 0; i < 2; ++i) {
+    auto conn = test.connect("test-addr");
+    conn.sendHttpGet(kj::str("/", i));
+    conn.recvHttp200("OK");
+  }
+  // tail's batch of 2 fills first; tail2's batch of 4 has not.
+  auto subreq = test.receiveInternetSubrequest("tail");
+  subreq.recv(R"(
+    POST / HTTP/1.1
+    Content-Length: 5
+    Host: tail
+    Content-Type: text/plain;charset=UTF-8
+
+    /0,/1)"_blockquote);
+  subreq.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+  KJ_EXPECT(!test.server.accept("tail2").poll(test.ws));
+
+  for (uint i = 2; i < 4; ++i) {
+    auto conn = test.connect("test-addr");
+    conn.sendHttpGet(kj::str("/", i));
+    conn.recvHttp200("OK");
+  }
+  auto subreq2 = test.receiveInternetSubrequest("tail2");
+  subreq2.recv(R"(
+    POST / HTTP/1.1
+    Content-Length: 11
+    Host: tail2
+    Content-Type: text/plain;charset=UTF-8
+
+    /0,/1,/2,/3)"_blockquote);
+  subreq2.send(R"(
+    HTTP/1.1 200 OK
+    Content-Length: 0
+
+  )"_blockquote);
+}
+
 KJ_TEST("Server: tail workers turned off") {
+
   TestServer test(R"((
     services = [
       ( name = "hello",

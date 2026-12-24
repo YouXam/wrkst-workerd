@@ -202,7 +202,19 @@ pub struct WorkerInterfaceList(pub Vec<Tail>);
 
 pub struct Tail {
     pub streaming: bool,
-    pub worker: Option<KjOwn<WorkerInterface>>,
+    pub target: TailTarget,
+    /// Batched delivery to this buffered tail target, when it opted in.
+    pub batch: Option<crate::bindings::TailBatch>,
+    /// The target's index among the worker's buffered tails, which its batcher is
+    /// keyed by across requests.
+    pub batch_key: u32,
+}
+
+/// Where a tail's events go: a request already started for this one event, or the
+/// channel a batch starts a request on when it sends.
+pub enum TailTarget {
+    Worker(Option<KjOwn<WorkerInterface>>),
+    Channel(Rc<dyn Channel>),
 }
 
 impl SubrequestChannel {
@@ -287,10 +299,38 @@ impl WorkerInterfaceList {
     pub(crate) fn is_streaming(&self, index: usize) -> bool {
         self.0.get(index).is_some_and(|tail| tail.streaming)
     }
-    pub(crate) fn take(&mut self, index: usize) -> Result<KjOwn<WorkerInterface>> {
+    pub(crate) fn is_batched(&self, index: usize) -> bool {
+        self.0.get(index).is_some_and(|tail| tail.batch.is_some())
+    }
+    pub(crate) fn batch_max_traces(&self, index: usize) -> u32 {
         self.0
-            .get_mut(index)
-            .and_then(|tail| tail.worker.take())
-            .ok_or_else(|| kj::failed!("tail worker {index} already taken"))
+            .get(index)
+            .and_then(|tail| tail.batch)
+            .map_or(0, |batch| batch.max_traces)
+    }
+    pub(crate) fn batch_max_delay_ms(&self, index: usize) -> u32 {
+        self.0
+            .get(index)
+            .and_then(|tail| tail.batch)
+            .map_or(0, |batch| batch.max_delay_ms)
+    }
+    pub(crate) fn batch_key(&self, index: usize) -> u32 {
+        self.0.get(index).map_or(0, |tail| tail.batch_key)
+    }
+    pub(crate) fn take(&mut self, index: usize) -> Result<KjOwn<WorkerInterface>> {
+        match self.0.get_mut(index).map(|tail| &mut tail.target) {
+            Some(TailTarget::Worker(worker)) => worker
+                .take()
+                .ok_or_else(|| kj::failed!("tail worker {index} already taken")),
+            _ => Err(kj::failed!("tail worker {index} already taken")),
+        }
+    }
+    pub(crate) fn take_channel(&mut self, index: usize) -> Result<Box<SubrequestChannel>> {
+        match self.0.get_mut(index).map(|tail| &mut tail.target) {
+            Some(TailTarget::Channel(channel)) => {
+                Ok(Box::new(SubrequestChannel(Rc::clone(channel))))
+            }
+            _ => Err(kj::failed!("tail {index} has no channel to batch on")),
+        }
     }
 }

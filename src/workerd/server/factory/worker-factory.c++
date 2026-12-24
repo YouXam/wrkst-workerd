@@ -1123,15 +1123,42 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
     ::rust::Box<WorkerInterfaceList> tails,
     kj::Maybe<kj::Rc<OtlpSpanExporter>> otlpExporter) {
   kj::Vector<kj::Own<WorkerInterface>> bufferedTailWorkers;
+  kj::Vector<kj::Rc<server::TraceBatcher>> bufferedBatchers;
   kj::Vector<kj::Own<WorkerInterface>> streamingTailWorkers;
+  auto& factoryImpl = worker.factory.getImpl();
   for (size_t i = 0; i < tails->len(); i++) {
-    (tails->is_streaming(i) ? streamingTailWorkers : bufferedTailWorkers).add(tails->take(i));
+    if (tails->is_streaming(i)) {
+      streamingTailWorkers.add(tails->take(i));
+    } else if (tails->is_batched(i)) {
+      auto key = tails->batch_key(i);
+      auto& batcher = worker.tailBatchers.findOrCreate(key, [&]() {
+        auto channel = tails->take_channel(i);
+        TraceBatcher::Options options{
+          .maxTraces = tails->batch_max_traces(i),
+          .maxDelay = tails->batch_max_delay_ms(i) * kj::MILLISECONDS,
+        };
+        return kj::HashMap<uint32_t, kj::Rc<TraceBatcher>>::Entry{key,
+          kj::rc<TraceBatcher>(options, factoryImpl.timer, worker.tailBatchTasks,
+              [channel = kj::mv(channel)](kj::Array<kj::Own<Trace>> traces) mutable
+                  -> kj::Promise<void> {
+          auto metadata = kj::heap<RequestMetadata>(IoChannelFactory::SubrequestMetadata{});
+          auto tailWorker = channel->start_request(kj::mv(metadata));
+          auto event = kj::heap<api::TraceCustomEvent>(
+              api::TraceCustomEvent::TYPE, kj::mv(traces));
+          co_await tailWorker->customEvent(kj::mv(event));
+        })};
+      });
+      bufferedBatchers.add(batcher.addRef());
+    } else {
+      bufferedTailWorkers.add(tails->take(i));
+    }
   }
   KJ_IF_SOME(dynamic, worker.dynamicSource) {
     for (auto& tail: dynamic.tails) bufferedTailWorkers.add(tail->startRequest({}));
     for (auto& tail: dynamic.streamingTails) streamingTailWorkers.add(tail->startRequest({}));
   }
-  if (bufferedTailWorkers.empty() && streamingTailWorkers.empty() && otlpExporter == kj::none) {
+  if (bufferedTailWorkers.empty() && bufferedBatchers.empty() && streamingTailWorkers.empty() &&
+      otlpExporter == kj::none) {
     return kj::none;
   }
 
@@ -1159,10 +1186,14 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
 
   // The buffered tail workers get the trace once it completes. The observer and the IoContext
   // each hold the tracer, so it lives until every event is recorded.
-  if (!bufferedTailWorkers.empty()) {
+  if (!bufferedTailWorkers.empty() || !bufferedBatchers.empty()) {
     worker.waitUntilTasks.add(tracer->onComplete().then(
-        kj::coCapture([tailWorkers = bufferedTailWorkers.releaseAsArray()](
+        kj::coCapture([tailWorkers = bufferedTailWorkers.releaseAsArray(),
+                          batchers = bufferedBatchers.releaseAsArray()](
                           kj::Own<Trace> trace) mutable -> kj::Promise<void> {
+      for (auto& batcher: batchers) {
+        batcher->add(kj::addRef(*trace));
+      }
       for (auto& tailWorker: tailWorkers) {
         auto event = kj::heap<api::TraceCustomEvent>(
             api::TraceCustomEvent::TYPE, kj::arr(kj::addRef(*trace)));
@@ -1504,6 +1535,7 @@ CompiledWorker::Impl::Impl(const WorkerFactory& factory, kj::String name)
       name(kj::mv(name)),
       timerChannel(factory.getImpl().timer, factory.getImpl().monotonicClock),
       waitUntilTasks(*this),
+      tailBatchTasks(*this),
       remoteNamespaces(kj::rc<api::RemoteActorNamespaceStates>()) {}
 
 void CompiledWorker::Impl::taskFailed(kj::Exception&& exception) {
@@ -2042,14 +2074,46 @@ kj::Promise<ScheduledOutcome> worker_run_scheduled(
   };
 }
 
+namespace {
+// Sends every queued trace of `impl`'s batchers and waits for their batches and the
+// `waitUntil()` tasks, until both are empty: either may start the other, as a tail worker's
+// delivery runs in try/catch-free background work.
+kj::Promise<void> flushTailBatchers(CompiledWorker::Impl& impl) {
+  for (;;) {
+    kj::Vector<kj::Promise<void>> flushing;
+    bool queued = false;
+    for (auto& entry: impl.tailBatchers) {
+      flushing.add(entry.value->flush());
+      queued = queued || entry.value->pending() > 0;
+    }
+    if (!flushing.empty()) {
+      co_await kj::joinPromises(flushing.releaseAsArray());
+    }
+    if (!impl.waitUntilTasks.isEmpty()) {
+      co_await impl.waitUntilTasks.onEmpty();
+    }
+    if (impl.waitUntilTasks.isEmpty() && !queued) {
+      bool pending = false;
+      for (auto& entry: impl.tailBatchers) pending = pending || entry.value->pending() > 0;
+      if (!pending) co_return;
+    }
+  }
+}
+}  // namespace
+
 bool worker_has_wait_until_tasks(const CompiledWorker& worker) {
-  return !worker.getImpl().waitUntilTasks.isEmpty();
+  auto& impl = worker.getImpl();
+  if (!impl.waitUntilTasks.isEmpty()) return true;
+  for (auto& entry: impl.tailBatchers) {
+    if (entry.value->pending() > 0) return true;
+  }
+  return false;
 }
 
 kj::Promise<void> worker_wait_until_tasks_empty(const CompiledWorker& worker) {
   auto& impl = worker.getImpl();
   // The tasks may outlive the caller's reference to the worker: keep it while they run.
-  return impl.waitUntilTasks.onEmpty().attach(kj::addRef(impl));
+  return flushTailBatchers(impl).attach(kj::addRef(impl));
 }
 
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
@@ -2170,6 +2234,8 @@ void worker_set_otlp_exporter(
 void worker_unlink(const CompiledWorker& worker) {
   auto& impl = worker.getImpl();
   impl.waitUntilTasks.clear();
+  impl.tailBatchers.clear();
+  impl.tailBatchTasks.clear();
   impl.subrequestChannels.clear();
   impl.actorClassChannels.clear();
   impl.rpcChannels.clear();

@@ -55,6 +55,7 @@ use crate::channels::Persistent;
 use crate::channels::RequestMetadata;
 use crate::channels::SubrequestChannel;
 use crate::channels::Tail;
+use crate::channels::TailTarget;
 use crate::channels::TokenUsage;
 use crate::channels::WorkerEntrypoint;
 use crate::channels::WorkerInterface;
@@ -157,7 +158,8 @@ pub struct LinkedChannels {
     /// Indexed by actor class channel less `first_actor_class`.
     pub actor_class: Vec<Rc<dyn ActorClass>>,
     pub cache: Option<Rc<dyn Channel>>,
-    pub tails: Vec<Rc<dyn Channel>>,
+    /// Buffered tails, with the batching parameters of the ones opted in.
+    pub tails: Vec<(Rc<dyn Channel>, Option<crate::bindings::TailBatch>)>,
     pub streaming_tails: Vec<Rc<dyn Channel>>,
     pub worker_loaders: Vec<Rc<WorkerLoaderNamespace>>,
     /// The subrequest channel whose props come from the request's Access blob.
@@ -1175,17 +1177,52 @@ impl WorkerService {
         is_tracer: bool,
     ) -> Result<Vec<Tail>> {
         let mut tails = Vec::new();
-        for (list, streaming) in [(&channels.tails, false), (&channels.streaming_tails, true)] {
-            for tail in list {
-                if let Some(worker) = self.start_tail(tail, is_tracer)? {
-                    tails.push(Tail {
-                        streaming,
-                        worker: Some(worker),
-                    });
+        for (index, (tail, batch)) in channels.tails.iter().enumerate() {
+            // A batched tail is started when a batch is sent, not per event. A tail of the
+            // worker itself is started per event instead: as a tracer's request it must know
+            // not to be tailed in turn (`start_tail`).
+            let self_tail = tail
+                .worker_entrypoint()
+                .is_some_and(|target| ptr::eq(target.worker, self.as_ref()));
+            let target = if batch.is_some() && !self_tail {
+                if !self.tail_allowed(tail, is_tracer) {
+                    continue;
                 }
+                TailTarget::Channel(Rc::clone(tail))
+            } else {
+                let Some(worker) = self.start_tail(tail, is_tracer)? else {
+                    continue;
+                };
+                TailTarget::Worker(Some(worker))
+            };
+            tails.push(Tail {
+                streaming: false,
+                target,
+                batch: *batch,
+                batch_key: u32::try_from(index).unwrap_or(u32::MAX),
+            });
+        }
+        for tail in &channels.streaming_tails {
+            if let Some(worker) = self.start_tail(tail, is_tracer)? {
+                tails.push(Tail {
+                    streaming: true,
+                    target: TailTarget::Worker(Some(worker)),
+                    batch: None,
+                    batch_key: u32::MAX,
+                });
             }
         }
         Ok(tails)
+    }
+
+    /// Whether the tail `tail` may be started for an event that is (`is_tracer`) or is not a
+    /// tail worker's.
+    fn tail_allowed(self: &Rc<Self>, tail: &Rc<dyn Channel>, is_tracer: bool) -> bool {
+        match tail.worker_entrypoint() {
+            Some(target) if target.worker.broken.get() || target.worker.is_removed() => false,
+            Some(target) if ptr::eq(target.worker, self.as_ref()) => !is_tracer,
+            _ => true,
+        }
     }
 
     /// Starts a tail worker for one of this worker's events: a request or an onHibernate handler.

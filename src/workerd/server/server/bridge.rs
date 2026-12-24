@@ -1624,6 +1624,13 @@ pub mod ffi {
         fn len(self: &WorkerInterfaceList) -> usize;
         fn is_streaming(self: &WorkerInterfaceList, index: usize) -> bool;
         fn take(self: &mut WorkerInterfaceList, index: usize) -> Result<KjOwn<WorkerInterface>>;
+        /// Whether the buffered tail at `index` opted into batched delivery.
+        fn is_batched(self: &WorkerInterfaceList, index: usize) -> bool;
+        fn batch_max_traces(self: &WorkerInterfaceList, index: usize) -> u32;
+        fn batch_max_delay_ms(self: &WorkerInterfaceList, index: usize) -> u32;
+        fn batch_key(self: &WorkerInterfaceList, index: usize) -> u32;
+        /// The channel of a batched tail, which each batch starts a request on.
+        fn take_channel(self: &mut WorkerInterfaceList, index: usize) -> Result<Box<SubrequestChannel>>;
     }
 }
 

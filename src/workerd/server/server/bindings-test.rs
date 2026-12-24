@@ -69,6 +69,7 @@ fn designator(service: &str) -> Designator {
         props_json: None,
         cluster_address: None,
         error_context: String::new(),
+        tail_batch: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn without_context(designators: &[Designator]) -> Vec<Designator> {
         .iter()
         .map(|designator| Designator {
             error_context: String::new(),
+            tail_batch: None,
             ..designator.clone()
         })
         .collect()
@@ -136,25 +138,31 @@ fn subrequest_channels_start_after_the_special_ones() {
                 props_json: Some("{\"x\":1}".to_owned()),
                 cluster_address: None,
                 error_context: "Worker \"main\"'s binding \"SVC\"".to_owned(),
+                tail_batch: None,
             },
             Designator {
                 error_context: "Worker \"main\"'s binding \"KV\"".to_owned(),
+                tail_batch: None,
                 ..designator("kv-svc")
             },
             Designator {
                 error_context: "Worker \"main\"'s binding \"R2\"".to_owned(),
+                tail_batch: None,
                 ..designator("r2-svc")
             },
             Designator {
                 error_context: "Worker \"main\"'s binding \"Q\"".to_owned(),
+                tail_batch: None,
                 ..designator("q-svc")
             },
             Designator {
                 error_context: "Worker \"main\"'s binding \"AE\"".to_owned(),
+                tail_batch: None,
                 ..designator("ae-svc")
             },
             Designator {
                 error_context: "Worker \"main\"'s binding \"HD\"".to_owned(),
+                tail_batch: None,
                 ..designator("hd-svc")
             },
         ]
@@ -462,7 +470,10 @@ fn crypto_key_pem_and_jwk() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "one binding list, each kind checked once")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one binding list, each kind checked once"
+)]
 fn experimental_bindings_are_refused_without_the_flag() {
     let build = |mut bindings: struct_list::Builder<'_, binding::Owned>| {
         let mut eval = bindings.reborrow().get(0);

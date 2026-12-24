@@ -757,6 +757,17 @@ struct ServiceDesignator {
   # process's config; an admin `repointBinding` call can change it and `name` without reloading
   # the Worker. When empty or absent, the binding resolves `name` in this process only.
 
+  tailBatch :group {
+    # For an entry of a Worker's `tails`: traces of completed events for this target are
+    # collected and sent in batches, one `sendTraces` call per batch, instead of one call per
+    # event. Off unless `enabled` is true. Ignored on other designators (bindings, `streamingTails`).
+    enabled @5 :Bool;
+    maxTraces @6 :UInt32;
+    # Traces a batch holds before it is sent. 0 means 64.
+    maxDelayMs @7 :UInt32;
+    # Longest the oldest trace of a batch waits, in milliseconds. 0 means 100.
+  }
+
   # TODO(someday): Options to specify which event types are allowed.
   # TODO(someday): Allow adding an outgoing middleware stack here (see TODO in Service, above).
 }

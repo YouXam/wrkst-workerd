@@ -211,6 +211,7 @@ fn designator(service: &str, entrypoint: Option<&str>) -> Designator {
         props_json: None,
         cluster_address: None,
         error_context: "Worker \"w\"'s binding \"b\"".to_owned(),
+        tail_batch: None,
     }
 }
 

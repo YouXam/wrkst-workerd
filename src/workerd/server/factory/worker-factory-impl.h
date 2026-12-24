@@ -7,6 +7,7 @@
 // The private state behind worker-factory.h, shared by the factory's source files.
 
 #include "single-tenant-policy.h"
+#include "tail-batcher.h"
 #include "worker-factory.h"
 
 #include <workerd/api/actor.h>
@@ -180,6 +181,11 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   double otlpSampleRatio = 1;
   kj::String otlpInstanceId;
   kj::TaskSet waitUntilTasks;
+  // Each buffered tail target that batches its traces (`tailBatch`), by the target's
+  // `batch_key`.
+  kj::HashMap<uint32_t, kj::Rc<TraceBatcher>> tailBatchers;
+  // Runs the batchers' send loops.
+  kj::TaskSet tailBatchTasks;
 
   // The compiled compatibility flags of a config worker; a dynamic worker's live in its source.
   kj::Own<capnp::MallocMessageBuilder> flagsArena;
