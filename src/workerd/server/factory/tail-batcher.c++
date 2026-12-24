@@ -94,7 +94,7 @@ kj::Promise<void> TraceBatcher::pump(kj::Own<TraceBatcher> self) {
     inFlight = count;
     auto array = batch.releaseAsArray();
     co_await kj::evalNow([&]() { return deliver(kj::mv(array)); })
-        .catch_([this](kj::Exception&& e) {
+        .catch_([](kj::Exception&& e) {
       KJ_LOG(WARNING, "tail batch delivery failed; dropping the batch", e);
     });
     inFlight = 0;
