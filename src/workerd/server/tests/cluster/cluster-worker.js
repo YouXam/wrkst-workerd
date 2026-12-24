@@ -177,6 +177,20 @@ export default {
       await scheduler.wait(Number(delay));
     }
 
+    // Test hook: lose the capture of the DO named by `name`, so the next
+    // commit fails.
+    if (url.pathname === '/lose-capture') {
+      try {
+        // Dynamic import: workers without the unsafe_module flag can still load
+        // this module, and never call this route.
+        const { default: unsafe } = await import('workerd:unsafe');
+        await unsafe.loseCapture(stub);
+        return Response.json({ ok: true });
+      } catch (err) {
+        return Response.json({ error: String(err) }, { status: 500 });
+      }
+    }
+
     if (url.pathname === '/rpc-identity') {
       try {
         return Response.json(await stub.identity());

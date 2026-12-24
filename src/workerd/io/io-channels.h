@@ -357,6 +357,13 @@ class IoChannelFactory: public virtual kj::Refcounted {
     virtual kj::Promise<void> evictForTest(EvictWebSocketMode webSocketMode) {
       JSG_FAIL_REQUIRE(Error, "evict() can only be used on a Durable Object stub.");
     }
+
+    // Test-only: marks the Durable Object's replicated commit capture as lost, so that its next
+    // commit cannot be acknowledged. Only channels that point at an actor support this; others
+    // throw.
+    virtual kj::Promise<void> loseCaptureForTest() {
+      JSG_FAIL_REQUIRE(Error, "loseCapture() can only be used on a Durable Object stub.");
+    }
   };
 
   // Obtain an object representing a particular subrequest channel.

@@ -222,6 +222,18 @@ impl Channel for HostChannel {
         })
     }
 
+    fn lose_capture_for_test(&self) -> LocalBoxFuture<'_, Result<()>> {
+        let inner = self
+            .live
+            .borrow()
+            .as_ref()
+            .map(|live| Rc::clone(&live.inner));
+        Box::pin(async move {
+            let inner = inner.ok_or_else(|| self.revocation.error())?;
+            self.revocation.guard(inner.lose_capture_for_test()).await
+        })
+    }
+
     fn require_allows_transfer(&self) -> Result<()> {
         Err(not_transferable("A channel to an in-process server"))
     }

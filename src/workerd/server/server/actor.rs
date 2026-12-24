@@ -1214,6 +1214,24 @@ impl Channel for RoutedChannel {
             }
         })
     }
+
+    fn lose_capture_for_test(&self) -> LocalBoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let namespace = self
+                .namespace
+                .upgrade()
+                .ok_or_else(|| kj::disconnected!("the Durable Object namespace is gone"))?;
+            match namespace
+                .resolve(ffi::actor_id_clone(&self.id), false)
+                .await?
+            {
+                Resolved::Here(container) => container.lose_capture_for_test(),
+                Resolved::Remote(..) => Err(kj::failed!(
+                    "jsg.Error: Cannot lose the capture of a Durable Object another instance owns."
+                )),
+            }
+        })
+    }
 }
 
 /// What a stub's request does when the instance it reached answers that the object moved, or
@@ -1891,12 +1909,18 @@ impl ActorContainer {
     /// so nothing writes behind the next leader.
     fn release(&self, actor: Option<&KjOwn<ffi::ActorHandle>>) -> Option<Led> {
         if let Some(actor) = actor
-            && self
-                .namespace
-                .upgrade()
-                .is_some_and(|ns| ns.cluster().is_some())
+            && let Some(ns) = self.namespace.upgrade()
+            && let Some(node) = ns.cluster()
         {
             ffi::actor_close_storage(actor);
+            let unique_key = ns.unique_key().unwrap_or_default();
+            if node.actor_failed(unique_key, &self.root_key) {
+                // A commit failed, so the local database may hold writes the bucket lacks: drop
+                // its files and dormant entry, so the next request takes the object over again
+                // from the bucket rather than resuming this database.
+                ns.clear_storage(&self.root_key);
+                node.forget_dormant(unique_key, &self.root_key);
+            }
         }
         self.led.borrow_mut().take()
     }
@@ -2177,6 +2201,27 @@ impl ActorContainer {
             }
             this.evict_when_idle(hibernate).await
         })
+    }
+
+    /// Test hook: marks the object's commit capture lost, so that its next commit fails to be
+    /// acknowledged.
+    fn lose_capture_for_test(self: &Rc<Self>) -> Result<()> {
+        let ns = self.namespace()?;
+        let unique_key = ns.unique_key().unwrap_or_default();
+        let node = ns
+            .cluster()
+            .ok_or_else(|| kj::failed!("jsg.Error: the namespace is not clustered."))?;
+        if !self.is_root() {
+            return Err(kj::failed!(
+                "jsg.Error: loseCapture() needs the root Durable Object."
+            ));
+        }
+        if !node.lose_capture(unique_key, &self.root_key) {
+            return Err(kj::failed!(
+                "jsg.Error: Cannot lose the capture of a Durable Object that is not open here."
+            ));
+        }
+        Ok(())
     }
 
     /// Test hook: evicts the actor and its facets, those that are running; the bulk eviction
@@ -2795,6 +2840,11 @@ impl Channel for ActorChannel {
 
     fn evict_for_test(&self, hibernate: bool) -> LocalBoxFuture<'_, Result<()>> {
         self.container.evict_for_test(hibernate)
+    }
+
+    fn lose_capture_for_test(&self) -> LocalBoxFuture<'_, Result<()>> {
+        let result = self.container.lose_capture_for_test();
+        Box::pin(async move { result })
     }
 }
 

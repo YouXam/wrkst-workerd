@@ -248,6 +248,15 @@ jsg::Promise<void> UnsafeModule::evict(
   return context.awaitIo(js, kj::mv(promise));
 }
 
+jsg::Promise<void> UnsafeModule::loseCapture(jsg::Lock& js, jsg::Ref<Fetcher> stub) {
+  auto& context = IoContext::current();
+  auto channel = stub->getSubrequestChannel(context);
+  auto promise = kj::evalNow([&channel]() {
+    return channel->loseCaptureForTest();
+  }).attach(kj::mv(channel));
+  return context.awaitIo(js, kj::mv(promise));
+}
+
 jsg::Promise<void> UnsafeModule::evictAllDurableObjects(
     jsg::Lock& js, jsg::Optional<EvictOptions> options) {
   auto& context = IoContext::current();

@@ -477,14 +477,36 @@ impl Cluster {
             .await
     }
 
-    /// Make an object's captured commits durable in the bucket.
+    /// Make an object's captured commits durable in the bucket. A commit that fails may leave
+    /// this node's database ahead of the bucket, so the object is never resumable from it.
     pub async fn sync_actor(&self, ns: &str, actor: &str) -> Result<()> {
-        self.leaders.commit(&self.leadership, ns, actor).await
+        let synced = self.leaders.commit(&self.leadership, ns, actor).await;
+        if synced.is_err() {
+            self.leaders.fail(ns, actor);
+        }
+        synced
     }
 
     /// Stop capturing an object that left this node.
     pub fn close_actor(&self, ns: &str, actor: &str) {
         self.leaders.retire(ns, actor);
+    }
+
+    /// Whether a commit on `ns`/`actor` failed, leaving the local database possibly ahead of
+    /// the bucket.
+    pub fn actor_failed(&self, ns: &str, actor: &str) -> bool {
+        self.leaders.failed(ns, actor)
+    }
+
+    /// Forgets an object's dormant entry and copies of its log.
+    pub fn forget_dormant_actor(&self, ns: &str, actor: &str) {
+        self.leaders.forget(ns, actor);
+    }
+
+    /// Test hook: marks an open object's capture lost, so that its next commit
+    /// fails to be acknowledged.
+    pub fn lose_capture_actor(&self, ns: &str, actor: &str) -> bool {
+        self.leaders.lose_capture(ns, actor)
     }
 
     /// Capture the database at `path` of an object's facet, lane

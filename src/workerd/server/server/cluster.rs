@@ -812,6 +812,23 @@ impl ClusterNode {
         }
     }
 
+    /// Whether a commit on the object failed here, leaving this node's database possibly ahead
+    /// of the bucket.
+    pub fn actor_failed(&self, unique_key: &str, actor: &str) -> bool {
+        self.cluster.actor_failed(unique_key, actor)
+    }
+
+    /// Forgets an object's dormant entry and copies of its log.
+    pub fn forget_dormant(&self, unique_key: &str, actor: &str) {
+        self.cluster.forget_dormant_actor(unique_key, actor);
+    }
+
+    /// Test hook: marks an open object's capture lost, so that its next commit fails to be
+    /// acknowledged.
+    pub fn lose_capture(&self, unique_key: &str, actor: &str) -> bool {
+        self.cluster.lose_capture_actor(unique_key, actor)
+    }
+
     /// Where a request for Durable Object `actor` of `namespace` should run.
     /// If this instance leads the object, or claims it now, the result is
     /// `Leader::Here` with the leadership epoch. Otherwise it is

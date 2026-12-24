@@ -65,6 +65,10 @@ struct Slot {
     /// Commits running on this slot, which an eviction waits out before releasing the object.
     commits: Cell<usize>,
     idle: tokio::sync::Notify,
+    /// Set once a commit on this slot failed. The local database may then hold writes the
+    /// bucket lacks, so nothing uploads it, keeps it dormant, or resumes it: the object is
+    /// taken over again from the bucket at the next epoch.
+    failed: Cell<bool>,
 }
 
 impl Slot {
@@ -77,6 +81,7 @@ impl Slot {
             pushing: Cell::new(false),
             commits: Cell::new(0),
             idle: tokio::sync::Notify::new(),
+            failed: Cell::new(false),
         })
     }
 
@@ -386,6 +391,20 @@ impl Leaders {
     pub async fn commit(&self, leadership: &Leadership, ns: &str, actor: &str) -> Result<()> {
         let slot = self.slot(ns, actor)?;
         let _committing = Committing::new(&slot);
+        self.commit_slot(leadership, &slot).await
+    }
+
+    /// Records that a commit on `ns`/`actor` failed, so that this node's database may be
+    /// ahead of the bucket: nothing uploads, keeps it dormant, or resumes it.
+    pub fn fail(&self, ns: &str, actor: &str) {
+        if let Some(slot) = self.objects.borrow().get(&object_key(ns, actor)) {
+            slot.failed.set(true);
+        }
+    }
+
+    /// `commit`'s loop over one slot: wait for the captured commits to be acknowledged,
+    /// uploading them on behalf of the commits that wait on the same slot.
+    async fn commit_slot(&self, leadership: &Leadership, slot: &Rc<Slot>) -> Result<()> {
         let target = {
             let guard = slot.object.lock().await;
             let target = slot.capture.borrow().last()?;
@@ -400,8 +419,8 @@ impl Leaders {
                 let _ = acked.changed().await;
                 continue;
             }
-            let _pushing = Pushing(&slot);
-            self.push(leadership, &slot).await?;
+            let _pushing = Pushing(slot);
+            self.push(leadership, slot).await?;
         }
     }
 
@@ -620,6 +639,14 @@ impl Leaders {
         while slot.commits.get() > 0 {
             slot.idle.notified().await;
         }
+        if slot.failed.get() {
+            // A commit failed, so the local database may hold writes the bucket lacks: never
+            // upload it, nor keep it dormant for the next request to resume. The next request
+            // takes the object over again from the bucket at the next epoch.
+            self.retiring.borrow_mut().remove(&key);
+            self.forget(ns, actor);
+            return;
+        }
         self.tier_one(&slot).await;
         // Still retiring: no takeover here cleared its files meanwhile.
         let current = self.retiring.borrow().get(&key).cloned();
@@ -708,6 +735,34 @@ impl Leaders {
     pub fn wal_write(&self, ns: &str, actor: &str, file: &str, offset: u64, data: &[u8]) {
         if let Some(slot) = self.objects.borrow().get(&object_key(ns, actor)) {
             slot.capture.borrow_mut().write(file, offset, data);
+        }
+    }
+
+    /// Whether a commit on `ns`/`actor` failed while it was led here, so that the local
+    /// database may hold writes the bucket lacks.
+    pub fn failed(&self, ns: &str, actor: &str) -> bool {
+        let key = object_key(ns, actor);
+        self.objects
+            .borrow()
+            .get(&key)
+            .is_some_and(|slot| slot.failed.get())
+            || self
+                .retiring
+                .borrow()
+                .get(&key)
+                .is_some_and(|slot| slot.failed.get())
+    }
+
+    /// Test hook: marks an open object's capture lost, so that its next commit
+    /// fails to be acknowledged.
+    pub fn lose_capture(&self, ns: &str, actor: &str) -> bool {
+        let slot = self.objects.borrow().get(&object_key(ns, actor)).cloned();
+        match slot {
+            Some(slot) => {
+                slot.capture.borrow_mut().lose("lost for test".to_owned());
+                true
+            }
+            None => false,
         }
     }
 }

@@ -527,6 +527,14 @@ impl Channel for RemoteActorChannel {
             ))
         })
     }
+
+    fn lose_capture_for_test(&self) -> futures::future::LocalBoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(kj::failed!(
+                "jsg.Error: Cannot lose the capture of a Durable Object on another instance."
+            ))
+        })
+    }
 }
 
 // =====================================================================================

@@ -76,6 +76,15 @@ pub trait Channel {
         })
     }
 
+    /// Test hook: loses the capture of the actor behind the channel.
+    fn lose_capture_for_test(&self) -> LocalBoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(kj::failed!(
+                "jsg.Error: loseCapture() can only be used on a Durable Object stub."
+            ))
+        })
+    }
+
     /// The worker entrypoint behind the channel, for a worker starting its tail workers: a
     /// worker whose tail is one of its own entrypoints starts that tail as a tracer, so that the
     /// tail's own request is not tailed in turn. `None` for a channel that is not a worker
@@ -236,6 +245,9 @@ impl SubrequestChannel {
     }
     pub(crate) async fn evict_for_test(&self, hibernate: bool) -> Result<()> {
         self.0.evict_for_test(hibernate).await
+    }
+    pub(crate) async fn lose_capture_for_test(&self) -> Result<()> {
+        self.0.lose_capture_for_test().await
     }
 }
 

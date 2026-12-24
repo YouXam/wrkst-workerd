@@ -637,6 +637,9 @@ kj::Own<WorkerInterface> SubrequestChannelHandle::startRequest(
 kj::Promise<void> SubrequestChannelHandle::evictForTest(IoChannelFactory::EvictWebSocketMode mode) {
   return channel->evict_for_test(mode == IoChannelFactory::EvictWebSocketMode::HIBERNATE);
 }
+kj::Promise<void> SubrequestChannelHandle::loseCaptureForTest() {
+  return channel->lose_capture_for_test();
+}
 void SubrequestChannelHandle::requireAllowsTransfer() {
   channel->require_allows_transfer();
 }

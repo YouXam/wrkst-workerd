@@ -127,6 +127,11 @@ class UnsafeModule final: public jsg::Object {
   jsg::Promise<void> evict(
       jsg::Lock& js, jsg::Ref<Fetcher> stub, jsg::Optional<EvictOptions> options);
 
+  // Test-only: marks the replicated state of the Durable Object referred to by `stub` as no longer
+  // capturable, so that its next commit fails to be acknowledged. Rejects if `stub` is not a
+  // Durable Object stub of a replicated namespace.
+  jsg::Promise<void> loseCapture(jsg::Lock& js, jsg::Ref<Fetcher> stub);
+
   // Test-only: gracefully evict every currently-running Durable Object that this worker can
   // address (in evictable namespaces). Unlike abortAllDurableObjects(), this preserves durable
   // storage and hibernates hibernatable WebSockets by default, or closes them if options.webSockets
@@ -146,6 +151,7 @@ class UnsafeModule final: public jsg::Object {
     JSG_METHOD(abortAllDurableObjects);
     JSG_METHOD(deleteAllDurableObjects);
     JSG_METHOD(evict);
+    JSG_METHOD(loseCapture);
     JSG_METHOD(evictAllDurableObjects);
     JSG_METHOD(isTestAutogateEnabled);
     JSG_METHOD(startedFromStartupSnapshot);

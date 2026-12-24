@@ -203,7 +203,7 @@ impl Capture {
         }
     }
 
-    fn lose(&mut self, why: String) {
+    pub fn lose(&mut self, why: String) {
         self.lost.get_or_insert(why);
     }
 

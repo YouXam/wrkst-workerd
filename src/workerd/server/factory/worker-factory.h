@@ -465,6 +465,7 @@ class SubrequestChannelHandle final: public IoChannelFactory::SubrequestChannel 
 
   kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata) override;
   kj::Promise<void> evictForTest(IoChannelFactory::EvictWebSocketMode mode) override;
+  kj::Promise<void> loseCaptureForTest() override;
   void requireAllowsTransfer() override;
   kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> getTokenMaybeSync(
       IoChannelFactory::ChannelTokenUsage usage) override;

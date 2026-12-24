@@ -1521,6 +1521,7 @@ pub mod ffi {
             self: &'a SubrequestChannel,
             hibernate: bool,
         ) -> Result<()>;
+        async unsafe fn lose_capture_for_test<'a>(self: &'a SubrequestChannel) -> Result<()>;
 
         /// A Durable Object class, from which actors are made.
         type ActorClassChannel;
@@ -1630,7 +1631,10 @@ pub mod ffi {
         fn batch_max_delay_ms(self: &WorkerInterfaceList, index: usize) -> u32;
         fn batch_key(self: &WorkerInterfaceList, index: usize) -> u32;
         /// The channel of a batched tail, which each batch starts a request on.
-        fn take_channel(self: &mut WorkerInterfaceList, index: usize) -> Result<Box<SubrequestChannel>>;
+        fn take_channel(
+            self: &mut WorkerInterfaceList,
+            index: usize,
+        ) -> Result<Box<SubrequestChannel>>;
     }
 }
 

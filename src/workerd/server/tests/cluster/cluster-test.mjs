@@ -2593,6 +2593,60 @@ async function facetAdd(port, name, path) {
   return r.body.count;
 }
 
+test('cluster: a commit whose capture is lost aborts the object and it is taken over from the bucket', async () => {
+  await withCluster(1, async ({ nodes, bucket }) => {
+    const [node] = nodes;
+    const first = await fetchJson(node.httpPort, '/increment?name=capture-lost');
+    assert.strictEqual(first.status, 200, JSON.stringify(first.body));
+    assert.strictEqual(first.body.count, 1);
+    const id = first.body.id;
+    // Losing the capture means the next commit cannot be acknowledged.
+    const lost = await fetchJson(node.httpPort, '/lose-capture?name=capture-lost');
+    assert.strictEqual(lost.status, 200, JSON.stringify(lost.body));
+    // The unacknowledged write fails the request.
+    const second = await fetchJson(node.httpPort, '/increment?name=capture-lost');
+    assert.strictEqual(second.status, 500, JSON.stringify(second.body));
+    // The next read does not see the unacknowledged write: the object was
+    // dropped, and is taken over again from the bucket.
+    const read = await fetchJson(node.httpPort, '/get?name=capture-lost');
+    assert.strictEqual(read.status, 200, JSON.stringify(read.body));
+    assert.strictEqual(read.body.count, 1);
+    // The next write succeeds without a restart, over the acknowledged state.
+    const third = await fetchJson(node.httpPort, '/increment?name=capture-lost');
+    assert.strictEqual(third.status, 200, JSON.stringify(third.body));
+    assert.strictEqual(third.body.count, 2);
+    const prefix = objectPrefix(id);
+    const record = JSON.parse(await bucket.get(`${prefix}/leader.json`));
+    assert(record.epoch >= 2, `the object must be recovered at a new epoch: ${JSON.stringify(record)}`);
+    assert.match(node.stderr, /recovers \d+/);
+    // Nothing of the old epoch's session is resumed locally.
+    assert.doesNotMatch(node.stderr, /capture-lost epoch 1 resumes/);
+  });
+});
+
+test('cluster: a commit whose bucket upload fails aborts the object and it is taken over from the bucket', async () => {
+  await withCluster(1, async ({ nodes, bucket }) => {
+    const [node] = nodes;
+    const first = await fetchJson(node.httpPort, '/increment?name=upload-fail');
+    assert.strictEqual(first.status, 200, JSON.stringify(first.body));
+    const id = first.body.id;
+    // The next commit's upload fails in the bucket.
+    await bucket.setFaults([
+      { method: 'PUT', prefix: `${objectPrefix(id)}/log/`, status: 500, times: 1 },
+    ]);
+    const second = await fetchJson(node.httpPort, '/increment?name=upload-fail');
+    assert.strictEqual(second.status, 500, JSON.stringify(second.body));
+    assert.deepStrictEqual(await bucket.faultHits(), [1]);
+    // The unacknowledged write is not served, and the object is taken over again.
+    const read = await fetchJson(node.httpPort, '/get?name=upload-fail');
+    assert.strictEqual(read.status, 200, JSON.stringify(read.body));
+    assert.strictEqual(read.body.count, 1);
+    const third = await fetchJson(node.httpPort, '/increment?name=upload-fail');
+    assert.strictEqual(third.status, 200, JSON.stringify(third.body));
+    assert.strictEqual(third.body.count, 2);
+  });
+});
+
 test('cluster: a DO reopened where it was closed resumes its epoch', async () => {
   await withCluster(1, async ({ nodes, bucket }) => {
     const [node] = nodes;
