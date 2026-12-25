@@ -454,6 +454,12 @@ async fn handle(
                 "ERROR: The HttpService did not generate a response.",
             );
         }
+        // Refused before anything ran: the client may send it again.
+        Err(e) if !sender.sent() && not_delivered(&e) => {
+            let text = b"Service Unavailable";
+            let body = bytes::Bytes::from_static(text);
+            let _ = sender.send_closing(503, text, Head::empty(), body);
+        }
         // The head went out already, or the peer is gone (as kj: no response).
         Err(e) if sender.sent() || e.exception_type() == KjExceptionType::Disconnected => {
             sender.abort();
@@ -464,6 +470,21 @@ async fn handle(
             let _ = sender.send_closing(500, text, Head::empty(), body);
         }
     }
+}
+
+/// `jsg::REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID`: the request failed before it reached the
+/// application, so sending it again runs it at most once.
+const REQUEST_NOT_DELIVERED_DETAIL_ID: u64 = 0x1a07_d0b6_559b_aea6;
+
+/// Whether `error` is a disconnect from a request that never ran (`jsg::isRetryable`, with
+/// `REQUEST_NOT_DELIVERED_DETAIL_ID`): answered with 503 rather than a dropped connection.
+fn not_delivered(error: &KjError) -> bool {
+    error.exception_type() == KjExceptionType::Disconnected
+        && error.details().is_some_and(|details| {
+            details
+                .iter()
+                .any(|(id, _)| *id == REQUEST_NOT_DELIVERED_DETAIL_ID)
+        })
 }
 
 /// The response side of one request, shared by the kj `Response` or `ConnectResponse` handed to

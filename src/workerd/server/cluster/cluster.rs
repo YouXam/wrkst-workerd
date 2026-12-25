@@ -372,7 +372,7 @@ impl Cluster {
             }
             claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
         }
-        if matches!(claim, Claim::Led(_)) && self.is_draining() {
+        if matches!(claim, Claim::Led(_)) && !self.leadership.may_claim_in(ns) {
             return Err(crate::Error::NotHere(format!(
                 "{ns}/{actor}: this node is draining"
             )));
@@ -722,6 +722,18 @@ impl Cluster {
     pub fn start_draining(&self) {
         self.leadership.may_claim.set(false);
         self.lessee.start_draining();
+    }
+
+    /// Stops claiming objects of `namespace`, whose Worker is being removed
+    /// here, as `start_draining` does for all: its objects are let go, and
+    /// routed to their next leader.
+    pub fn stop_claiming(&self, namespace: &str) {
+        self.leadership.stop_claiming(namespace);
+    }
+
+    /// Claims objects of `namespace` again, once its removal is over.
+    pub fn resume_claiming(&self, namespace: &str) {
+        self.leadership.resume_claiming(namespace);
     }
 
     /// Publishes that this instance drains, so that peers choose it for no

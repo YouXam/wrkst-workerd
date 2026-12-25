@@ -673,13 +673,15 @@ impl ClusterNode {
         deadlines
     }
 
-    /// Hands off an object this draining instance leads at `epoch` but does not run, once it is
-    /// at rest here, unless the handoff's deadline passes first. Answers whether it was released;
-    /// one that was not is abandoned (`Cluster::abandon_actor`).
+    /// Hands off an object this instance leads at `epoch` but does not run, as it drains or its
+    /// namespace's Worker is removed, once it is at rest here, unless the handoff's deadline
+    /// passes first. Answers whether it was released; one that was not is abandoned
+    /// (`Cluster::abandon_actor`).
     pub async fn release(&self, namespace: &str, actor: &str, epoch: u64) -> bool {
-        let Some(deadlines) = self.deadlines.get() else {
-            return false;
-        };
+        let deadlines = self
+            .deadlines
+            .get()
+            .unwrap_or_else(|| self.handoff_deadlines());
         let release = self.cluster.release_actor(namespace, actor, epoch);
         let released = match tokio::time::timeout_at(deadlines.handoff, release).await {
             Ok(Ok(released)) => released,
@@ -742,6 +744,18 @@ impl ClusterNode {
         let hash = cluster::namespace_hash(unique_key);
         self.namespaces.borrow_mut().remove(&hash);
         self.cluster.remove_namespace_assignment(&hash);
+    }
+
+    /// Stops claiming objects of `unique_key`'s namespace, whose Worker is being removed: the
+    /// namespace stays advertised, so that peers keep routing its objects here while they are
+    /// handed off, rather than claim them at the next epoch under requests still in flight.
+    pub fn stop_claiming(&self, unique_key: &str) {
+        self.cluster.stop_claiming(unique_key);
+    }
+
+    /// Claims objects of `unique_key`'s namespace again, once its removed Worker is gone.
+    pub fn resume_claiming(&self, unique_key: &str) {
+        self.cluster.resume_claiming(unique_key);
     }
 
     /// `forget_namespace`, publishing the record in the background.
@@ -1331,7 +1345,14 @@ impl Committer {
                 cluster
                     .sync_actor(&namespace, &object)
                     .await
-                    .map_err(|e| kj::failed!("{namespace}/{object}: commit failed: {e}"))
+                    .map_err(|e| match e {
+                        // Another instance leads the object now, and none of this commit's
+                        // writes are its: the request may be sent again, where it leads.
+                        cluster::Error::Superseded(_) => {
+                            moved(&format!("{namespace}/{object}: commit failed: {e}"))
+                        }
+                        e => kj::failed!("{namespace}/{object}: commit failed: {e}"),
+                    })
             }
             .boxed_local(),
         ))

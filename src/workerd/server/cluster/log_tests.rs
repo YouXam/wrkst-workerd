@@ -707,7 +707,7 @@ fn a_superseded_leaders_commit_is_not_acknowledged() {
         .unwrap();
 
     let commit = rt.block_on(a_leaders.commit(&a_lead, "ns", "x"));
-    assert!(matches!(&commit, Err(Error::Replica(_))), "{commit:?}");
+    assert!(matches!(&commit, Err(Error::Superseded(_))), "{commit:?}");
     assert_eq!(
         commit.unwrap_err().to_string(),
         "replica: ns/x: epoch 1 was superseded"

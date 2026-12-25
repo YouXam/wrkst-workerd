@@ -1142,10 +1142,12 @@ impl WorkerService {
         // The object's own handoff (closing its WebSockets with 1001) still runs on a removed
         // Worker, in the actor it dispatches to; everything else that was kept across the removal
         // fails with an error the caller can catch, as the drain may have dropped the channels.
+        // Nothing ran: it is a disconnect marked not delivered, which the caller may send again
+        // and an HTTP listener answers with 503.
         if self.removed.get() && !ffi::request_metadata_from_handoff(&metadata) {
-            return Err(kj::failed!(
+            return Err(crate::cluster::not_delivered(kj::disconnected!(
                 "jsg.Error: Cannot dispatch to a Worker that has been removed."
-            ));
+            )));
         }
         let channels = self.channels()?;
 

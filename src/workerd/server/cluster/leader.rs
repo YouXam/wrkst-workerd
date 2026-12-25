@@ -372,7 +372,7 @@ impl Leaders {
             object.files.push(upload(&object.replica, snapshot).await?);
         }
         if !leadership.open(ns, actor, led.epoch).await? {
-            return Err(Error::Replica(format!(
+            return Err(Error::Superseded(format!(
                 "{ns}/{actor}: epoch {} was superseded before it opened",
                 led.epoch
             )));
@@ -440,7 +440,7 @@ impl Leaders {
         };
         let file = put(&replica, round, staged).await?;
         if leadership.current_epoch(&ns, &actor).await? != Some(epoch) {
-            return Err(Error::Replica(format!(
+            return Err(Error::Superseded(format!(
                 "{ns}/{actor}: epoch {epoch} was superseded"
             )));
         }

@@ -10,6 +10,7 @@ gives up at the removal's stop deadline instead of holding the admin channel.
 
 import base64
 import errno
+import json
 import os
 import shutil
 import socket
@@ -63,6 +64,9 @@ export class Counter {
     }
     if (url.pathname === "/hold") {
       await scheduler.wait(Number(url.searchParams.get("ms") ?? 2000));
+    }
+    if (url.pathname === "/sleep-write") {
+      await scheduler.wait(Number(url.searchParams.get("ms") ?? 1000));
     }
     if (url.pathname === "/set-alarm") {
       await this.state.storage.setAlarm(Date.now() + Number(url.searchParams.get("ms") ?? 1500));
@@ -183,6 +187,7 @@ class Node:
     def __init__(self, root, name, bucket, stop_timeout_ms):
         self.name = name
         self.port = free_port()
+        self.address = f"127.0.0.1:{free_port()}"
         self.disk = os.path.join(root, name)
         os.makedirs(self.disk)
         config = os.path.join(root, f"{name}.wd-test")
@@ -206,6 +211,7 @@ class Node:
                 "config",
                 "--experimental",
                 f"--socket-addr=http=127.0.0.1:{self.port}",
+                f"--cluster-addr={self.address}",
                 f"--directory-path=local={self.disk}",
                 f"--admin-fd={theirs.fileno()}",
             ],
@@ -356,6 +362,75 @@ class DynamicHandoffTest(unittest.TestCase):
         self.assertEqual(node1.admin_call(f"do Counter alarm2-ns tenant/alarm2 {source}"), "added")
         time.sleep(2.5)
         self.assertEqual(request(node1.port, "alarm2", "/status"), (200, '{"count":0,"fired":1}'))
+
+    def test_requests_during_removal_are_served_and_in_flight_ones_commit(self):
+        nodes, source = self.cluster()
+        node0, node1 = nodes
+        # The same namespace on both nodes: node0's Worker leads the hot object, node1's reaches
+        # it through its own namespace (a local binding), and a third Worker on node1 through a
+        # remote Durable Object binding to node0.
+        self.assertEqual(node0.admin_call(f"do Counter inflight-ns tenant/inflight {source}"), "added")
+        self.assertEqual(node1.admin_call(f"do Counter inflight-ns tenant/inflight {source}"), "added")
+        self.assertEqual(
+            node1.admin_call(
+                f"dobind tenant/caller {source} COUNTER tenant/inflight Counter {node0.address}"
+            ),
+            "added",
+        )
+        self.assertEqual(request(node0.port, "inflight"), (200, "1"))
+        # A request sleeps in the object and then commits a write.
+        held = {}
+
+        def slow():
+            held["result"] = request(node0.port, "inflight", "/sleep-write?ms=1200", timeout=15)
+
+        thread = threading.Thread(target=slow)
+        thread.start()
+        time.sleep(0.2)
+        # Requests arriving during the removal, at both nodes and through both bindings: each is
+        # served where the object is, waiting for its handoff, and none fails.
+        errors = []
+        answered = []
+        lock = threading.Lock()
+
+        def hammer(port, route):
+            while thread.is_alive():
+                try:
+                    status, body = request(port, route)
+                except Exception as error:  # A dropped connection counts too.
+                    status, body = None, repr(error)
+                with lock:
+                    if status == 200:
+                        answered.append(int(body))
+                    else:
+                        errors.append((route, status, body))
+                time.sleep(0.02)
+
+        workers = [
+            threading.Thread(target=hammer, args=(node0.port, "inflight")),
+            threading.Thread(target=hammer, args=(node1.port, "inflight")),
+            threading.Thread(target=hammer, args=(node1.port, "caller")),
+        ]
+        for t in workers:
+            t.start()
+        time.sleep(0.1)
+        # Removing the Worker while a request is in flight answers at once; the handoff lets the
+        # request finish and commit at its epoch before the object moves.
+        started = time.time()
+        self.assertEqual(node0.admin_call("remove tenant/inflight"), "removed")
+        self.assertLess(time.time() - started, 1.0)
+        thread.join()
+        for t in workers:
+            t.join()
+        logs = f"node0:\n{node0.errors()}\nnode1:\n{node1.errors()}"
+        self.assertEqual(held["result"][0], 200, f"{held}\n{logs}")
+        self.assertEqual(errors, [], logs)
+        # Every write counted once: the first, the slow one, and each answered request.
+        answers = sorted(answered + [int(held["result"][1])])
+        self.assertEqual(answers, list(range(2, 2 + len(answers))))
+        status, body = request(node1.port, "inflight", "/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["count"], 1 + len(answers))
 
     def test_add_waiting_for_handoff_gives_up_at_the_stop_deadline(self):
         nodes, source = self.cluster(stop_timeout_ms=1200)

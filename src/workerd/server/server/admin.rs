@@ -707,8 +707,11 @@ impl RemoveWorkerOutcome {
 
 impl Server {
     /// The admin channel's `removeWorker`: takes the dynamically added worker `service_name` out
-    /// of the graph — its invocations fail from now on and the name is free for another add —
-    /// and drains what is still running in the background before unlinking it.
+    /// of the graph — the name is free for another add — and drains what is still running in the
+    /// background before unlinking it. It answers at once. A worker with clustered Durable
+    /// Objects serves on until they are handed off: a request for one of them waits for its
+    /// handoff and follows it to its next leader. Its invocations fail from then on, or at once
+    /// for a worker with none.
     pub(crate) async fn remove_worker(
         self: &Rc<Self>,
         service_name: String,
@@ -744,47 +747,49 @@ impl Server {
             .into_iter()
             .map(|(_, namespace)| namespace)
             .collect();
-        let handoff = self.cluster().map(|node| {
-            let clustered: Vec<_> = namespaces
-                .iter()
-                .filter(|namespace| namespace.cluster().is_some())
-                .cloned()
-                .collect();
-            (node.handoff_deadlines(), clustered)
-        });
+        let deadlines = self.cluster().map(|node| node.handoff_deadlines());
+        let clustered: Vec<_> = namespaces
+            .iter()
+            .filter(|namespace| namespace.cluster().is_some())
+            .cloned()
+            .collect();
         for namespace in &namespaces {
             namespace.begin_removal();
         }
         // The whole handoff, bound by the stop timeout: an add waiting for the keys gives up past
         // it rather than hold the admin queue.
-        self.begin_releasing(
-            worker,
-            handoff.as_ref().map(|(deadlines, _)| deadlines.stop),
-        );
-        worker.begin_removal();
+        self.begin_releasing(worker, deadlines.map(|deadlines| deadlines.stop));
+        let handoff = match deadlines {
+            Some(deadlines) if !clustered.is_empty() => {
+                // Every object is marked as being handed off before anything else runs, so a
+                // request for one waits for the handoff rather than start at the old epoch, and
+                // the worker serves on until the handoff ends (`drain_removed_worker`).
+                let handoff = actor::hand_off_all(clustered.clone(), deadlines);
+                self.depart(service_name.clone(), Rc::clone(worker));
+                Some(Handoff {
+                    namespaces: clustered,
+                    handoff: handoff.boxed_local(),
+                })
+            }
+            _ => {
+                worker.begin_removal();
+                None
+            }
+        };
         self.drain_removed_worker(Rc::clone(worker), handoff);
-        // Publish the dropped namespaces before answering, so a peer moving
-        // objects to this instance after the removal sees that it no longer
-        // holds them. The drain is already running, so a cancelled request
-        // leaves the removal to finish.
-        if let Some(node) = self.cluster() {
-            node.publish_namespaces().await;
-        }
         Ok(RemoveWorkerOutcome::removed())
     }
 
     /// Hands off the clustered objects the removed `worker` leads and waits, in the background,
     /// for what it still runs to finish, then unlinks it: its channels (and the references to
     /// the graph) go, the worker is destroyed, and its `uniqueKey`s are free. The handoff starts
-    /// at once, bounded by the stop's deadlines: it closes the objects' WebSockets (1001) and
-    /// aborts what they still run, so a request that never ends (an open WebSocket) does not
-    /// hold the handoff or a peer's takeover back. Cancelled by the server's teardown, the wait
-    /// still unlinks.
-    fn drain_removed_worker(
-        self: &Rc<Self>,
-        worker: Rc<WorkerService>,
-        handoff: Option<(crate::cluster::Deadlines, Vec<Rc<actor::ActorNamespace>>)>,
-    ) {
+    /// at once, bounded by the stop's deadlines: it lets the objects' requests in flight finish
+    /// (and commit at their epoch) until the in-flight deadline, closes their WebSockets (1001)
+    /// and aborts what they still run then, so a request that never ends (an open WebSocket)
+    /// does not hold the handoff or a peer's takeover back. Once it ends the worker is removed:
+    /// it starts no request from then on, and its namespaces leave this instance. Cancelled by
+    /// the server's teardown, the wait still unlinks.
+    fn drain_removed_worker(self: &Rc<Self>, worker: Rc<WorkerService>, handoff: Option<Handoff>) {
         // The guard is made before the task is spawned: a cancelled task may never be polled,
         // and the worker still unlinks.
         let unlink = UnlinkOnDrop {
@@ -799,6 +804,19 @@ impl Server {
         let drain = self.factory().spawn(async move {
             let _unlink = unlink;
             let _finished = finished;
+            if let Some(Handoff {
+                namespaces,
+                handoff,
+            }) = handoff
+            {
+                handoff.await;
+                // New invocations fail from now on; a peer's request for one of its objects
+                // is still sent on until the worker is unlinked (`Server::finish_removing`).
+                worker.begin_removal();
+                for namespace in &namespaces {
+                    namespace.end_handoff();
+                }
+            }
             // Requests can start `waitUntil()` tasks, and those can start requests (loopback
             // bindings, tails), so both must be seen empty at once.
             let requests = async {
@@ -816,13 +834,7 @@ impl Server {
                     }
                 }
             };
-            match handoff {
-                Some((deadlines, namespaces)) if !namespaces.is_empty() => {
-                    futures::future::join(requests, actor::hand_off_all(&namespaces, deadlines))
-                        .await;
-                }
-                _ => requests.await,
-            }
+            requests.await;
             // A turn of its own, so the teardown cannot run inside the turn that finished the
             // worker's last request.
             if let Some(factory) = factory.upgrade() {
@@ -838,6 +850,13 @@ impl Server {
             done,
         });
     }
+}
+
+/// The handoff of a removed worker's clustered Durable Objects, under way: the worker serves on
+/// until it ends.
+struct Handoff {
+    namespaces: Vec<Rc<actor::ActorNamespace>>,
+    handoff: futures::future::LocalBoxFuture<'static, bool>,
 }
 
 /// How many of `total` objects a move of `share` (0..1) hands off:

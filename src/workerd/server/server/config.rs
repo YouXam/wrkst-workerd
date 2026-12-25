@@ -675,6 +675,10 @@ pub struct Server {
     /// The removals still draining (`removeWorker`), whose workers the drain leaves to them: a
     /// `waitUntil()` task set takes one waiter.
     pub(crate) removal_drains: RefCell<Vec<RemovalDrain>>,
+    /// Removed Workers with clustered Durable Objects, by service name, until they are unlinked:
+    /// while their objects are handed off they serve what a `workerRouter` sends them, and until
+    /// they are unlinked a peer's request for one of their objects, which follows it.
+    departing: RefCell<HashMap<String, Rc<WorkerService>>>,
     /// The dispatched scheduled events still running, which the exit drain waits for.
     pub(crate) dispatches_in_flight: Cell<usize>,
     /// The exit drain, waiting for `dispatches_in_flight` to reach zero.
@@ -871,15 +875,17 @@ impl Server {
     pub(crate) fn finish_removing(&self, worker: &WorkerService) {
         // This node's alarms for the removed namespaces go first: whoever adds one next (here)
         // adopts them from the bucket.
-        if let Some(node) = self.cluster.clone() {
-            for (_, namespace) in worker.namespaces() {
-                if let Some(key) = namespace.unique_key()
-                    && namespace.cluster().is_some()
-                {
-                    node.forget_alarms(key);
-                }
+        for (_, namespace) in worker.namespaces() {
+            namespace.end_removal();
+            if let (Some(node), Some(key)) = (&self.cluster, namespace.unique_key())
+                && namespace.cluster().is_some()
+            {
+                node.forget_alarms(key);
             }
         }
+        self.departing
+            .borrow_mut()
+            .retain(|_, departing| !std::ptr::eq(Rc::as_ptr(departing), worker));
         let mut registry = self.namespaces_by_unique_key.borrow_mut();
         for (_, namespace) in worker.namespaces() {
             let Some(key) = namespace.unique_key() else {
@@ -1019,11 +1025,24 @@ impl Server {
     /// `workerRouter` forwards to. Looked up per request, since a Worker may be added to the graph
     /// while it serves.
     pub fn worker_channel(&self, name: &str) -> Option<Rc<dyn Channel>> {
-        self.services
-            .get(name)
-            .as_ref()
-            .and_then(Service::as_worker)
-            .map(WorkerService::default_entrypoint)
+        match self.services.get(name) {
+            Some(service) => service.as_worker().map(WorkerService::default_entrypoint),
+            None => self
+                .departing_worker(name)
+                .filter(|worker| !worker.is_removed())
+                .map(|worker| worker.default_entrypoint()),
+        }
+    }
+
+    /// The removed Worker `name` until it is unlinked (`depart`).
+    pub(crate) fn departing_worker(&self, name: &str) -> Option<Rc<WorkerService>> {
+        self.departing.borrow().get(name).cloned()
+    }
+
+    /// Keeps the removed `worker` reachable as `name` while its Durable Objects are handed off,
+    /// until it is unlinked (`finish_removing`).
+    pub(crate) fn depart(&self, name: String, worker: Rc<WorkerService>) {
+        self.departing.borrow_mut().insert(name, worker);
     }
 
     /// Aborts every evictable actor. `reason` becomes the error of the actors' in-flight requests.
@@ -2012,6 +2031,7 @@ impl Server {
             admin: AdminState::default(),
             worker_registry: RefCell::default(),
             removal_drains: RefCell::default(),
+            departing: RefCell::default(),
             dispatches_in_flight: Cell::default(),
             dispatches_settled: RefCell::default(),
             namespaces_by_unique_key: RefCell::new(namespaces_by_unique_key),
@@ -2767,26 +2787,28 @@ impl ServerHandle {
         direct: bool,
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
-        let Some(service) = server.graph().get(service_name) else {
-            let missing = format!("service \"{service_name}\" is not loaded on this instance");
-            // A routed request followed a leader record here: the Worker was removed (its
-            // record not released yet) or is not loaded yet. Answer moved so the router drops
-            // its route and finds the object where it leads now.
-            if routed {
-                return Err(crate::cluster::moved(&missing));
-            }
-            return Err(not_delivered(remote::remote_target_not_found(&missing)));
+        let no_class = || {
+            not_delivered(remote::remote_target_not_found(&format!(
+                "service \"{service_name}\" has no Durable Object class \"{class_name}\""
+            )))
         };
-        let worker = service.as_worker().ok_or_else(|| {
-            not_delivered(remote::remote_target_not_found(&format!(
-                "service \"{service_name}\" has no Durable Object class \"{class_name}\""
-            )))
-        })?;
-        let namespace = worker.namespace(class_name).ok_or_else(|| {
-            not_delivered(remote::remote_target_not_found(&format!(
-                "service \"{service_name}\" has no Durable Object class \"{class_name}\""
-            )))
-        })?;
+        // A removed Worker not unlinked yet sends a request for one of its objects on, once the
+        // object's handoff is over, to where it runs.
+        let worker = match server.graph().get(service_name) {
+            Some(service) => service.as_worker().cloned().ok_or_else(no_class)?,
+            None => server.departing_worker(service_name).ok_or_else(|| {
+                let missing = format!("service \"{service_name}\" is not loaded on this instance");
+                // A routed request followed a leader record here: the Worker was removed (its
+                // record not released yet) or is not loaded yet. Answer moved so the router
+                // drops its route and finds the object where it leads now.
+                if routed {
+                    crate::cluster::moved(&missing)
+                } else {
+                    not_delivered(remote::remote_target_not_found(&missing))
+                }
+            })?,
+        };
+        let namespace = worker.namespace(class_name).ok_or_else(no_class)?;
         let node = server
             .cluster()
             .cloned()

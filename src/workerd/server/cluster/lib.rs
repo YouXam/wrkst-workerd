@@ -114,6 +114,10 @@ pub enum Error {
     /// object is not open here, or another leader took it over.
     #[error("replica: {0}")]
     Replica(String),
+    /// A leader's epoch was superseded before its commit or its open was acknowledged: another
+    /// instance leads the object now, and nothing of it was committed.
+    #[error("replica: {0}")]
+    Superseded(String),
     /// This instance does not serve the object and cannot claim it: it is draining, or the
     /// object's leader is this address's previous instance. Nothing ran, so a request may follow
     /// the object to whichever instance serves it next.

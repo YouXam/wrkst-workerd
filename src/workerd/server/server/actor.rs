@@ -150,9 +150,15 @@ pub struct ActorNamespace {
     resolving: RefCell<HashMap<String, Rc<Notify>>>,
     /// Set for the namespace of a worker that cannot handle requests (`set_broken`).
     broken: Cell<bool>,
-    /// Set while the namespace's worker is removed, until its objects are handed off: new
-    /// requests and claims are sent on to where the object goes.
+    /// Set once the namespace's worker is removed: it claims no object from then on, and a
+    /// request for one it leads waits for its handoff and follows it.
     removing: Cell<bool>,
+    /// Set once the removed worker's objects are handed off (`end_handoff`): the namespace is
+    /// no longer advertised.
+    handed_off: Cell<bool>,
+    /// Set once the removed worker is unlinked (`end_removal`): a request that still reaches
+    /// the namespace is answered as `moved`.
+    removal_ended: Cell<bool>,
     /// Actors a stop left as they were at its deadline: they end as the process exits.
     left_behind: RefCell<Vec<Rc<ActorContainer>>>,
 }
@@ -201,6 +207,8 @@ impl ActorNamespace {
             resolving: RefCell::new(HashMap::new()),
             broken: Cell::new(false),
             removing: Cell::new(false),
+            handed_off: Cell::new(false),
+            removal_ended: Cell::new(false),
             left_behind: RefCell::new(Vec::new()),
         })
     }
@@ -211,12 +219,38 @@ impl ActorNamespace {
         self.broken.set(true);
     }
 
-    /// The namespace's worker was removed (`begin_removal`): it starts no request or claim from
-    /// now on, while its objects hand off.
+    /// The namespace's worker was removed: it claims no object from now on, while those it leads
+    /// hand off. It still advertises the namespace until `end_handoff`, so that peers route the
+    /// objects here meanwhile rather than claim them under requests still in flight; a request
+    /// for one waits for its handoff and follows it.
     pub fn begin_removal(&self) {
         self.removing.set(true);
         if let (Some(node), Some(unique_key)) = (self.cluster.get(), self.unique_key()) {
-            node.forget_namespace(unique_key);
+            node.stop_claiming(unique_key);
+        }
+    }
+
+    /// The removed worker's objects are handed off: this instance advertises the namespace no
+    /// more. Until `end_removal` it still claims none of its objects, and sends a request for one
+    /// on to where it runs.
+    pub fn end_handoff(&self) {
+        if !self.removing.get() || self.handed_off.replace(true) {
+            return;
+        }
+        if let (Some(node), Some(unique_key)) = (self.cluster.get(), self.unique_key()) {
+            node.forget_namespace_publishing(unique_key);
+        }
+    }
+
+    /// The removed worker is unlinked: the namespace serves nothing from now on, and this
+    /// instance claims its objects again, for a worker that takes the `uniqueKey` next.
+    pub fn end_removal(&self) {
+        if !self.removing.get() || self.removal_ended.replace(true) {
+            return;
+        }
+        self.end_handoff();
+        if let (Some(node), Some(unique_key)) = (self.cluster.get(), self.unique_key()) {
+            node.resume_claiming(unique_key);
         }
     }
 
@@ -291,7 +325,7 @@ impl ActorNamespace {
             return Err(invalid_config_error());
         }
         let key = ffi::actor_id_key(&id);
-        if self.removing.get() {
+        if self.removal_ended.get() {
             return Err(moved(&format!(
                 "{}/{key}: this Worker was removed",
                 self.unique_key().unwrap_or_default()
@@ -331,8 +365,8 @@ impl ActorNamespace {
         let route = || cluster.route(&unique_key, &self.service, &self.class_name, &key);
         let mut found = route().await?;
         if let Leader::Releasing(epoch) = found {
-            // Led here but not running: this draining instance lets it go, then sends the
-            // request on to whoever claims it.
+            // Led here but not running: this draining instance, or removed worker, lets it go,
+            // then sends the request on to whoever claims it.
             if cluster.release(&unique_key, &key, epoch).await {
                 self.clear_storage(&key);
             }
@@ -352,7 +386,7 @@ impl ActorNamespace {
                     return Ok(Resolved::Here(Client(container)));
                 }
                 // A container added once the handoff began might never be handed off.
-                if cluster.cluster.is_draining() {
+                if cluster.cluster.is_draining() || self.removing.get() {
                     return Err(moved(&format!("{key}: this node is draining")));
                 }
                 let container = ActorContainer::new_root(key.clone(), self, id);
@@ -1138,9 +1172,10 @@ impl Channel for RoutedChannel {
                 // handoff or a move: it answers the object itself or routes on.
                 ffi::request_metadata_set_forwarded_by(metadata.as_mut(), node.cluster.node());
             }
-            if direct && matches!(&*resolved, Resolved::Remote(..)) {
+            if direct && matches!(&*resolved, Resolved::Remote(..)) && !namespace.is_removing() {
                 // The caller chose this instance from the object's record, and it no longer
-                // leads the object: nothing ran, so it may find the new leader.
+                // leads the object: nothing ran, so it may find the new leader. A removed
+                // worker's namespace, whose objects peers still route here, relays instead.
                 return Err(moved(&format!(
                     "{}/{}: the object is not led here",
                     namespace.unique_key().unwrap_or_default(),
@@ -2861,31 +2896,39 @@ impl Channel for ActorChannel {
 /// A worker the admin channel removes hands off its own namespaces this way, on the same budget,
 /// so that its objects are peers' before the worker goes, rather than after this instance's lease
 /// expires.
-pub async fn hand_off_all(namespaces: &[Rc<ActorNamespace>], deadlines: Deadlines) -> bool {
+///
+/// Each object is marked as being handed off as this is called, before the future is first
+/// polled: from then on a request for it waits for the handoff and follows it.
+pub fn hand_off_all(
+    namespaces: Vec<Rc<ActorNamespace>>,
+    deadlines: Deadlines,
+) -> impl Future<Output = bool> + 'static {
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(HANDOFFS_AT_ONCE));
     let mut handoffs: Vec<_> = namespaces
         .iter()
         .flat_map(|ns| ns.handoffs(deadlines.in_flight, &slots))
         .map(Some)
         .collect();
-    tracing::info!(
-        "cluster: stopping: handing off Durable Objects: {}",
-        handoffs.len()
-    );
-    let heats: Vec<Heat> = handoffs.iter().flatten().map(|(heat, _)| *heat).collect();
-    let order = cluster_logic::handoff::busiest_first(&heats, cluster::now_ms());
-    let ordered: Vec<_> = order
-        .into_iter()
-        .filter_map(|i| handoffs[i].take())
-        .map(|(_, handoff)| handoff)
-        .collect();
-    // All at once: what each waits for first is its requests in flight, not a slot.
-    let all = futures::future::join_all(ordered);
-    let _ = tokio::time::timeout_at(deadlines.handoff, all).await;
-    for ns in namespaces {
-        ns.release_all(deadlines.release).await;
+    async move {
+        tracing::info!(
+            "cluster: stopping: handing off Durable Objects: {}",
+            handoffs.len()
+        );
+        let heats: Vec<Heat> = handoffs.iter().flatten().map(|(heat, _)| *heat).collect();
+        let order = cluster_logic::handoff::busiest_first(&heats, cluster::now_ms());
+        let ordered: Vec<_> = order
+            .into_iter()
+            .filter_map(|i| handoffs[i].take())
+            .map(|(_, handoff)| handoff)
+            .collect();
+        // All at once: what each waits for first is its requests in flight, not a slot.
+        let all = futures::future::join_all(ordered);
+        let _ = tokio::time::timeout_at(deadlines.handoff, all).await;
+        for ns in &namespaces {
+            ns.release_all(deadlines.release).await;
+        }
+        namespaces
+            .iter()
+            .all(|ns| ns.left_behind.borrow().is_empty())
     }
-    namespaces
-        .iter()
-        .all(|ns| ns.left_behind.borrow().is_empty())
 }

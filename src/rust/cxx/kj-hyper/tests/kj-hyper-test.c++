@@ -208,6 +208,12 @@ class TestService final: public kj::HttpService {
       KJ_UNIMPLEMENTED("not here");
     } else if (url == "/disconnected") {
       kj::throwException(KJ_EXCEPTION(DISCONNECTED, "gone"));
+    } else if (url == "/not-delivered") {
+      // As workerd refuses a request before it runs: retryable, marked not delivered
+      // (jsg::REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID).
+      auto exception = KJ_EXCEPTION(DISCONNECTED, "refused");
+      exception.setDetail(0x1a07d0b6559baea6ull, kj::heapArray<kj::byte>(0));
+      kj::throwException(kj::mv(exception));
     } else if (url == "/fail-mid-body") {
       auto out = response.send(200, "OK", responseHeaders, static_cast<uint64_t>(10));
       co_await out->write("hello"_kj.asBytes());
@@ -761,6 +767,16 @@ KJ_TEST("server: how a call that sends no response is answered") {
     auto conn = f.connect();
     conn->write("GET /disconnected HTTP/1.1\r\nHost: foo\r\n\r\n"_kj.asBytes()).wait(f.ws);
     KJ_EXPECT(conn->readAllText().wait(f.ws) == "");
+  }
+  {
+    // A disconnect marked not delivered: the request never ran, so the client is told it may
+    // send it again rather than see the connection dropped.
+    Fixture f;
+    auto conn = f.connect();
+    conn->write("GET /not-delivered HTTP/1.1\r\nHost: foo\r\n\r\n"_kj.asBytes()).wait(f.ws);
+    auto response = conn->readAllText().wait(f.ws);
+    KJ_EXPECT(response.startsWith("HTTP/1.1 503 Service Unavailable\r\n"), response);
+    KJ_EXPECT(response.endsWith("\r\n\r\nService Unavailable"), response);
   }
   {
     Fixture f;

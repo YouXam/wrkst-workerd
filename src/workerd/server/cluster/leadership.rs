@@ -120,6 +120,10 @@ pub struct Leadership {
     /// Objects this draining instance leads but failed to release: like the
     /// rest once it left, they go to whoever claims them.
     abandoned: RefCell<HashSet<String>>,
+    /// Namespaces whose Worker this instance is removing: as on a draining
+    /// instance, their objects are let go and none is claimed, while the rest
+    /// of this instance keeps claiming.
+    releasing: RefCell<HashSet<String>>,
 }
 
 struct Route {
@@ -158,7 +162,26 @@ impl Leadership {
             refused: RefCell::new(HashMap::new()),
             claimed: RefCell::new(HashMap::new()),
             abandoned: RefCell::new(HashSet::new()),
+            releasing: RefCell::new(HashSet::new()),
         }
+    }
+
+    /// Whether this instance may claim objects of `namespace`: not once it
+    /// drains, nor while the namespace's Worker is being removed here.
+    pub fn may_claim_in(&self, namespace: &str) -> bool {
+        self.may_claim.get() && !self.releasing.borrow().contains(namespace)
+    }
+
+    /// Stops claiming objects of `namespace`, whose Worker is being removed:
+    /// those this instance leads are let go (`Claim::Releasing`), and the
+    /// others are routed to their leader, or to a peer that claims them.
+    pub fn stop_claiming(&self, namespace: &str) {
+        self.releasing.borrow_mut().insert(namespace.to_owned());
+    }
+
+    /// Claims objects of `namespace` again, once its removal is over.
+    pub fn resume_claiming(&self, namespace: &str) {
+        self.releasing.borrow_mut().remove(namespace);
     }
 
     /// Forgets that `node` serves the object, after it answered that it does
@@ -271,7 +294,7 @@ impl Leadership {
                 None => (LeaderRecord::default(), Guard::Absent),
                 Some((body, version)) => {
                     let record: LeaderRecord = serde_json::from_slice(&body)?;
-                    if record.node == me && self.may_claim.get() {
+                    if record.node == me && self.may_claim_in(namespace) {
                         return Ok(Claim::Led(record.led()));
                     }
                     // A draining node lets its objects go, its own too. One
@@ -311,7 +334,7 @@ impl Leadership {
             };
             // No live instance leads it, and a draining one claims nothing:
             // a peer does.
-            if !self.may_claim.get() {
+            if !self.may_claim_in(namespace) {
                 return self.successor(namespace, &key, refused, now_ms).await;
             }
             let record = previous.successor(me);
@@ -326,7 +349,7 @@ impl Leadership {
             };
             // Draining may have started during the write: the object it
             // claimed is let go like the others this node leads.
-            if !self.may_claim.get() && written.is_some() {
+            if !self.may_claim_in(namespace) && written.is_some() {
                 return Ok(Claim::Releasing(record.epoch));
             }
             if let Some(guard) = written {

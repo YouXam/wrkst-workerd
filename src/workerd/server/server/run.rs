@@ -615,7 +615,7 @@ pub async fn run(
                     .map(|(_, ns)| ns)
                     .filter(|ns| ns.cluster().is_some())
                     .collect();
-                let handoff = std::pin::pin!(actor::hand_off_all(&namespaces, deadlines));
+                let handoff = std::pin::pin!(actor::hand_off_all(namespaces, deadlines));
                 let stopped = match futures::future::select(serving.as_mut(), handoff).await {
                     Either::Left((result, handoff)) => {
                         result?;
