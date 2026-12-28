@@ -376,6 +376,11 @@ kj::Promise<void> WorkerdAdminImpl::stats(StatsContext context) {
     auto name = std::string(stats[i].service_name);
     workers[i].setServiceName(kj::StringPtr(name.c_str(), name.size()));
     workers[i].setCpuMicros(stats[i].cpu_micros);
+    auto& dropped = stats[i].dropped_traces;
+    auto droppedTraces = workers[i].initDroppedTraces(dropped.size());
+    for (size_t tail = 0; tail < dropped.size(); ++tail) {
+      droppedTraces.set(tail, dropped[tail]);
+    }
   }
   return kj::READY_NOW;
 }

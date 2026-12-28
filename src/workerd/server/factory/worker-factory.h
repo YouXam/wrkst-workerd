@@ -208,6 +208,11 @@ uint64_t factory_timer_now(const WorkerFactory& factory);
 // The CPU time, in microseconds, `serviceName`'s workers spent running until now: never
 // decreasing for the life of the factory; zero for a name it has not compiled.
 uint64_t factory_worker_cpu_micros(const WorkerFactory& factory, ::rust::Str serviceName);
+// The traces each batched tail target of `serviceName` dropped until now, by the target's index
+// in the worker's `tails`: never decreasing for the life of the factory. The targets after the
+// last one that has had a trace are left out.
+::rust::Vec<uint64_t> factory_worker_dropped_traces(
+    const WorkerFactory& factory, ::rust::Str serviceName);
 kj::Promise<void> factory_sleep(const WorkerFactory& factory, uint64_t nanos);
 // Completes on the next turn of the event loop.
 kj::Promise<void> factory_eval_later(const WorkerFactory& factory);

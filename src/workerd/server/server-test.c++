@@ -1220,6 +1220,17 @@ class TestAdminClient {
     return result.finish();
   }
 
+  // What `stats()` reports as dropped by each tail target of the Worker service `serviceName`.
+  kj::Array<uint64_t> droppedTraces(kj::StringPtr serviceName) {
+    auto response = client.statsRequest().send().wait(ws);
+    for (auto worker: response.getWorkers()) {
+      if (worker.getServiceName() == serviceName) {
+        return KJ_MAP(dropped, worker.getDroppedTraces()) { return dropped; };
+      }
+    }
+    KJ_FAIL_REQUIRE("no stats for Worker", serviceName);
+  }
+
   template <typename Func>
   AdminAddResult addWorker(
       kj::StringPtr serviceName, kj::ArrayPtr<const byte> digest, Func&& buildWorker) {
@@ -6924,6 +6935,76 @@ KJ_TEST("Server: drain flushes a batched tail") {
 
   )"_blockquote);
   KJ_EXPECT(KJ_ASSERT_NONNULL(test.runTask).poll(test.ws));
+}
+
+KJ_TEST("Server: admin stats reports the traces a batched tail dropped") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(req, env, ctx) {
+                `    console.log("x".repeat(200000));
+                `    return new Response("OK");
+                `  }
+                `}
+            )
+          ],
+          tails = [
+            ( name = "quiet", tailBatch = (enabled = true, maxTraces = 1, maxDelayMs = 1000000) ),
+            ( name = "sink", tailBatch = (enabled = true, maxTraces = 1, maxDelayMs = 1000000) ),
+          ],
+        )
+      ),
+      ( name = "quiet",
+        worker = (
+          compatibilityDate = "2024-11-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async tail(req, env, ctx) {}
+                `}
+            )
+          ],
+        )
+      ),
+      ( name = "sink", external = (address = "sink-addr", http = (capnpConnectHost = "cappy")) ),
+    ],
+    sockets = [
+      ( name = "main", address = "test-addr", service = "hello" )
+    ]
+  ))"_kj);
+
+  TestAdminClient admin(test);
+  test.start();
+  KJ_EXPECT(admin.droppedTraces("hello").size() == 0);
+
+  // Nothing answers the sink, so its first batch stays in flight and the 16 MiB its queue may
+  // hold fill up with the traces behind it.
+  KJ_EXPECT_LOG(WARNING, "tail batch queue is full; dropping traces");
+  auto conn = test.connect("test-addr");
+  for (uint i = 0; i < 100; ++i) {
+    conn.sendHttpGet("/");
+    conn.recvHttp200("OK");
+  }
+  auto dropped = admin.droppedTraces("hello");
+  KJ_ASSERT(dropped.size() == 2);
+  KJ_EXPECT(dropped[0] == 0, dropped[0]);
+  KJ_EXPECT(dropped[1] > 0 && dropped[1] < 100, dropped[1]);
+  KJ_EXPECT(admin.droppedTraces("quiet").size() == 0);
+
+  // Each batch's delivery fails once its connection closes, which lets the server drain.
+  KJ_EXPECT_LOG(WARNING, "tail batch delivery failed; dropping the batch");
+  for (;;) {
+    auto accepted = test.server.accept("sink-addr");
+    if (!accepted.poll(test.ws)) break;
+    accepted.wait(test.ws);
+  }
 }
 
 KJ_TEST("Server: two batched tails batch independently") {

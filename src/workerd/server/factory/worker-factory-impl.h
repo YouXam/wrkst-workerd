@@ -140,6 +140,11 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   kj::HashMap<kj::String, kj::Rc<CpuCounter>> workerCpu;
   kj::Rc<CpuCounter> workerCpuCounter(kj::StringPtr name);
 
+  // The traces each Worker service's batched tail targets dropped, by service name and then by
+  // the target's `batch_key`. Kept for the life of the factory, like `workerCpu`; a target's
+  // batcher counts into its entry.
+  kj::HashMap<kj::String, kj::Vector<kj::Rc<uint64_t>>> tailDrops;
+
   // The Docker client of an actor's container. Actors and `setInactivityTimeout()` timers own the
   // client; while one lives, the actor's next incarnation takes the same one.
   struct Container {

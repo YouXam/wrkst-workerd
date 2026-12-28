@@ -58,12 +58,17 @@ struct MoveActorsResult {
 }
 
 struct WorkerCpu {
-  # One Worker service's cumulative CPU time spent running its JavaScript: the time its isolate
-  # was held under lock, on the threads that served it, since this process compiled the service.
-  # Microseconds; monotonic for the life of the service (and of the process, if a removed service
-  # is added again under the same name).
+  # One Worker service's counters since this process compiled the service. Each is monotonic for
+  # the life of the service (and of the process, if a removed service is added again under the
+  # same name).
   serviceName @0 :Text;
   cpuMicros @1 :UInt64;
+  # The CPU time spent running its JavaScript, in microseconds: the time its isolate was held
+  # under lock, on the threads that served it.
+  droppedTraces @2 :List(UInt64);
+  # The traces each `tailBatch` target dropped, because its queue was full or their delivery
+  # failed, by the target's index in the Worker's `tails`. The entry of a target that does not
+  # batch is 0, and the targets after the last one that has had a trace are left out.
 }
 
 interface ScheduledCompletion {

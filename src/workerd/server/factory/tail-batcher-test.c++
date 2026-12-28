@@ -50,12 +50,13 @@ struct Fixture {
   Delivered delivered;
   bool hold = false;
   kj::Vector<kj::Own<kj::PromiseFulfiller<void>>> pending;
+  kj::Rc<uint64_t> dropped = kj::rc<uint64_t>(0);
   kj::Own<TraceBatcher> batcher;
 
   explicit Fixture(TraceBatcher::Options options = {}) { init(options); }
 
   void init(TraceBatcher::Options options) {
-    batcher = kj::refcounted<TraceBatcher>(options, timer, tasks,
+    batcher = kj::refcounted<TraceBatcher>(options, timer, tasks, dropped.addRef(),
         [this](kj::Array<kj::Own<Trace>> traces) -> kj::Promise<void> {
       auto batch = kj::Vector<kj::String>();
       for (auto& trace: traces) {
@@ -101,7 +102,7 @@ KJ_TEST("tail batcher: a full batch is delivered at once") {
   for (uint i = 0; i < 3; ++i) f.batcher->add(makeTrace(i));
   f.waitScope.poll();
   KJ_EXPECT(f.batches() == "[0,1,2]", f.batches());
-  KJ_EXPECT(f.batcher->droppedTraces() == 0);
+  KJ_EXPECT(*f.dropped == 0);
 }
 
 KJ_TEST("tail batcher: a partial batch waits for maxDelay") {
@@ -134,8 +135,41 @@ KJ_TEST("tail batcher: count reached while a batch is in flight starts the next 
   KJ_EXPECT(f.batches() == "[0,1] [2,3]", f.batches());
 }
 
-KJ_TEST("tail batcher: traces stay in order across batches") {
+KJ_TEST("tail batcher: a backlog goes out as one batch") {
   Fixture f(TraceBatcher::Options{.maxTraces = 2, .maxDelay = 100 * kj::SECONDS});
+  f.hold = true;
+  f.batcher->add(makeTrace(0));
+  f.batcher->add(makeTrace(1));
+  f.poll();
+  // Queued while the first batch is in flight.
+  for (uint i = 2; i < 7; ++i) f.batcher->add(makeTrace(i));
+  f.release();
+  f.poll();
+  KJ_EXPECT(f.batches() == "[0,1] [2,3,4,5,6]", f.batches());
+}
+
+KJ_TEST("tail batcher: a batch ends at the trace and byte limits") {
+  Fixture f(TraceBatcher::Options{
+    .maxTraces = 1, .maxDelay = 100 * kj::SECONDS, .maxBatchTraces = 3, .maxBatchBytes = 100});
+  f.hold = true;
+  f.batcher->add(makeTrace(0));
+  f.poll();
+  // Queued while the first batch is in flight.
+  for (uint i = 1; i < 5; ++i) f.batcher->add(makeTrace(i));
+  f.batcher->add(makeTrace(5, 60));
+  f.batcher->add(makeTrace(6, 60));
+  // Larger than a batch may be: it goes alone.
+  f.batcher->add(makeTrace(7, 200));
+  for (uint i = 0; i < 4; ++i) {
+    f.release();
+    f.poll();
+  }
+  KJ_EXPECT(f.batches() == "[0] [1,2,3] [4,5] [6] [7]", f.batches());
+}
+
+KJ_TEST("tail batcher: traces stay in order across batches") {
+  Fixture f(
+      TraceBatcher::Options{.maxTraces = 2, .maxDelay = 100 * kj::SECONDS, .maxBatchTraces = 2});
   f.hold = true;
   for (uint i = 0; i < 5; ++i) f.batcher->add(makeTrace(i));
   f.poll();
@@ -182,15 +216,18 @@ KJ_TEST("tail batcher: flush waits for an in-flight batch") {
 }
 
 KJ_TEST("tail batcher: a full queue drops traces and counts them") {
-  Fixture f(TraceBatcher::Options{
-    .maxTraces = 2, .maxDelay = 100 * kj::SECONDS, .queueBatches = 2, .maxBytes = 1024});
+  Fixture f(TraceBatcher::Options{.maxTraces = 2,
+    .maxDelay = 100 * kj::SECONDS,
+    .maxBatchTraces = 2,
+    .queueBatches = 2,
+    .maxBytes = 1024});
   f.hold = true;
   // Batch of 2 in flight, then a queue of up to 4.
   for (uint i = 0; i < 2; ++i) f.batcher->add(makeTrace(i));
   f.waitScope.poll();
   KJ_EXPECT_LOG(WARNING, "tail batch queue is full; dropping traces");
   for (uint i = 2; i < 8; ++i) f.batcher->add(makeTrace(i));
-  KJ_EXPECT(f.batcher->droppedTraces() == 2);
+  KJ_EXPECT(*f.dropped == 2);
   KJ_EXPECT(f.batcher->pending() == 6);
 }
 
@@ -203,7 +240,7 @@ KJ_TEST("tail batcher: the byte limit drops traces") {
   f.batcher->add(makeTrace(1, 60));
   f.batcher->add(makeTrace(2, 40));
   f.batcher->add(makeTrace(3, 1));
-  KJ_EXPECT(f.batcher->droppedTraces() == 1);
+  KJ_EXPECT(*f.dropped == 1);
   Waiter waiter;
   waiter.arm(f.batcher->flush());
   f.poll();
@@ -211,10 +248,10 @@ KJ_TEST("tail batcher: the byte limit drops traces") {
   f.release();
   f.poll();
   KJ_EXPECT(waiter.done);
-  KJ_EXPECT(f.batches() == "[0] [1] [2]", f.batches());
+  KJ_EXPECT(f.batches() == "[0] [1,2]", f.batches());
 }
 
-KJ_TEST("tail batcher: a failed delivery drops its batch and the next continues") {
+KJ_TEST("tail batcher: a failed delivery drops and counts its batch and the next continues") {
   kj::EventLoop loop;
   kj::WaitScope waitScope{loop};
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
@@ -222,8 +259,9 @@ KJ_TEST("tail batcher: a failed delivery drops its batch and the next continues"
   kj::TaskSet tasks{errorHandler};
   uint batches = 0;
   bool failNext = true;
-  auto batcher = kj::refcounted<TraceBatcher>(TraceBatcher::Options{},
-      timer, tasks, [&](kj::Array<kj::Own<Trace>>) -> kj::Promise<void> {
+  auto dropped = kj::rc<uint64_t>(0);
+  auto batcher = kj::refcounted<TraceBatcher>(TraceBatcher::Options{}, timer, tasks,
+      dropped.addRef(), [&](kj::Array<kj::Own<Trace>>) -> kj::Promise<void> {
     ++batches;
     if (failNext) {
       failNext = false;
@@ -248,6 +286,7 @@ KJ_TEST("tail batcher: a failed delivery drops its batch and the next continues"
     KJ_EXPECT(waiter.done);
   }
   KJ_EXPECT(batches == 2);
+  KJ_EXPECT(*dropped == 1);
   KJ_EXPECT(batcher->pending() == 0);
 }
 

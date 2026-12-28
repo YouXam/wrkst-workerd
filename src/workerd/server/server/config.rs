@@ -1008,14 +1008,16 @@ impl Server {
     }
 
     /// The admin channel's `stats()`: every Worker service, in config order and then the
-    /// dynamically added ones, with the CPU time its workers spent running (microseconds) since
-    /// the factory compiled it: monotonic for the life of the factory.
+    /// dynamically added ones, with the CPU time its workers spent running (microseconds) and
+    /// the traces its tail targets dropped since the factory compiled it: monotonic for the life
+    /// of the factory.
     pub fn worker_cpu_stats(&self) -> Vec<ffi::WorkerCpu> {
         let factory = self.factory.raw();
         self.workers()
             .into_iter()
             .map(|(name, _)| ffi::WorkerCpu {
                 cpu_micros: ffi::factory_worker_cpu_micros(factory, &name),
+                dropped_traces: ffi::factory_worker_dropped_traces(factory, &name),
                 service_name: name,
             })
             .collect()

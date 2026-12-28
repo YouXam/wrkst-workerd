@@ -9,28 +9,36 @@
 
 #include <kj/async.h>
 #include <kj/function.h>
+#include <kj/refcount.h>
 #include <kj/vector.h>
 
 namespace workerd::server {
 
 // Collects the completed traces of one buffered tail target of a worker and
-// delivers them in batches: one delivery per batch, holding up to `maxTraces`
-// traces, started at once when the count is reached or after the oldest trace
-// has waited `maxDelay`. One batch is in flight per target at a time; traces
-// completed meanwhile queue for the next batch, so batches arrive in order.
+// delivers them in batches: one delivery per batch, started at once when
+// `maxTraces` traces are queued or after the oldest trace has waited
+// `maxDelay`. One batch is in flight per target at a time; traces completed
+// meanwhile queue, and the next batch takes as many of them as a batch may
+// hold, so batches arrive in order and grow with the backlog.
 //
 // The queue is bounded by trace count and bytes; when full, a new trace is
-// dropped and counted. A failed delivery drops its batch and logs a warning;
-// the batch is not retried.
+// dropped. A failed delivery drops its batch and logs a warning; the batch is
+// not retried. Both kinds of dropped trace are counted.
 class TraceBatcher final: public kj::Refcounted {
  public:
   struct Options {
-    // Traces a batch holds before it is sent at once.
+    // Queued traces that start a batch at once.
     uint32_t maxTraces = 64;
     // Longest the oldest queued trace waits for a batch.
     kj::Duration maxDelay = 100 * kj::MILLISECONDS;
-    // Traces queued (not in flight) may reach `maxTraces * queueBatches`, and
-    // their `bytesUsed` at most `maxBytes`; beyond either, new traces drop.
+    // A batch holds at most this many traces, or `maxTraces` if that is more,
+    // and ends before the trace that takes its `bytesUsed` past
+    // `maxBatchBytes`. It always holds one trace.
+    uint32_t maxBatchTraces = 1024;
+    uint64_t maxBatchBytes = 4 * 1024 * 1024;
+    // Traces queued (not in flight) may reach `queueBatches` times the most a
+    // batch holds, and their `bytesUsed` at most `maxBytes`; beyond either,
+    // new traces drop.
     uint32_t queueBatches = 4;
     uint64_t maxBytes = 16 * 1024 * 1024;
   };
@@ -38,8 +46,13 @@ class TraceBatcher final: public kj::Refcounted {
   // Delivers one non-empty batch of traces.
   using Deliver = kj::Function<kj::Promise<void>(kj::Array<kj::Own<Trace>>)>;
 
-  // `tasks` runs the send loop, so a task set can wait for it.
-  TraceBatcher(Options options, kj::Timer& timer, kj::TaskSet& tasks, Deliver deliver);
+  // `tasks` runs the send loop, so a task set can wait for it. `drops` counts the traces
+  // dropped; whoever shares it reads the count.
+  TraceBatcher(Options options,
+      kj::Timer& timer,
+      kj::TaskSet& tasks,
+      kj::Rc<uint64_t> drops,
+      Deliver deliver);
 
   // Queues `trace` for delivery; drops it when the queue is full.
   void add(kj::Own<Trace> trace);
@@ -48,9 +61,6 @@ class TraceBatcher final: public kj::Refcounted {
   // resolves once the queue is empty and no batch is in flight.
   kj::Promise<void> flush();
 
-  uint64_t droppedTraces() const {
-    return dropped;
-  }
   // Traces queued or in flight.
   size_t pending() const;
 
@@ -66,10 +76,10 @@ class TraceBatcher final: public kj::Refcounted {
   Options options;
   kj::Timer& timer;
   kj::TaskSet& tasks;
+  kj::Rc<uint64_t> drops;
   Deliver deliver;
   kj::Vector<Entry> queue;
   uint64_t queuedBytes = 0;
-  uint64_t dropped = 0;
   // Traces in the batch being delivered.
   size_t inFlight = 0;
   bool pumping = false;

@@ -9,17 +9,20 @@
 namespace workerd::server {
 
 TraceBatcher::TraceBatcher(
-    Options options, kj::Timer& timer, kj::TaskSet& tasks, Deliver deliver)
+    Options options, kj::Timer& timer, kj::TaskSet& tasks, kj::Rc<uint64_t> drops, Deliver deliver)
     : options(options),
       timer(timer),
       tasks(tasks),
-      deliver(kj::mv(deliver)) {}
+      drops(kj::mv(drops)),
+      deliver(kj::mv(deliver)) {
+  this->options.maxBatchTraces = kj::max(options.maxTraces, options.maxBatchTraces);
+}
 
 void TraceBatcher::add(kj::Own<Trace> trace) {
   auto bytes = trace->bytesUsed;
-  auto maxQueued = uint64_t(options.maxTraces) * options.queueBatches;
+  auto maxQueued = uint64_t(options.maxBatchTraces) * options.queueBatches;
   if (queue.size() >= maxQueued || queuedBytes + bytes > options.maxBytes) {
-    ++dropped;
+    auto dropped = ++*drops;
     KJ_LOG(WARNING, "tail batch queue is full; dropping traces", dropped);
     return;
   }
@@ -79,12 +82,19 @@ kj::Promise<void> TraceBatcher::pump(kj::Own<TraceBatcher> self) {
       }
     }
     if (queue.empty()) co_return;
-    auto count = kj::min(queue.size(), size_t(options.maxTraces));
+    auto maxCount = kj::min(queue.size(), size_t(options.maxBatchTraces));
+    size_t count = 0;
+    uint64_t bytes = 0;
+    while (count < maxCount) {
+      auto size = queue[count].trace->bytesUsed;
+      if (count > 0 && bytes + size > options.maxBatchBytes) break;
+      bytes += size;
+      ++count;
+    }
+    queuedBytes -= bytes;
     kj::Vector<kj::Own<Trace>> batch(count);
     for (size_t i = 0; i < count; ++i) {
-      auto trace = kj::mv(queue[i].trace);
-      queuedBytes -= trace->bytesUsed;
-      batch.add(kj::mv(trace));
+      batch.add(kj::mv(queue[i].trace));
     }
     // `kj::Vector` has no removeFirst; shift the rest down.
     for (size_t i = count; i < queue.size(); ++i) {
@@ -93,8 +103,10 @@ kj::Promise<void> TraceBatcher::pump(kj::Own<TraceBatcher> self) {
     queue.truncate(queue.size() - count);
     inFlight = count;
     auto array = batch.releaseAsArray();
-    co_await kj::evalNow([&]() { return deliver(kj::mv(array)); })
-        .catch_([](kj::Exception&& e) {
+    co_await kj::evalNow([&]() {
+      return deliver(kj::mv(array));
+    }).catch_([this, count](kj::Exception&& e) {
+      *drops += count;
       KJ_LOG(WARNING, "tail batch delivery failed; dropping the batch", e);
     });
     inFlight = 0;

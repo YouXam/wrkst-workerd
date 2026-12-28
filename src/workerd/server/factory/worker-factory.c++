@@ -346,6 +346,16 @@ uint64_t factory_worker_cpu_micros(const WorkerFactory& factory, ::rust::Str ser
   return 0;
 }
 
+::rust::Vec<uint64_t> factory_worker_dropped_traces(
+    const WorkerFactory& factory, ::rust::Str serviceName) {
+  ::rust::Vec<uint64_t> result;
+  auto key = kj::str(serviceName);
+  KJ_IF_SOME(drops, factory.getImpl().tailDrops.find(key)) {
+    for (auto& dropped: drops) result.push_back(*dropped);
+  }
+  return result;
+}
+
 // =======================================================================================
 // Single-tenant policy (the limits are in single-tenant-policy.h): observers, and tracing that
 // feeds tail workers directly.
@@ -1140,8 +1150,14 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
           .maxTraces = tails->batch_max_traces(i),
           .maxDelay = tails->batch_max_delay_ms(i) * kj::MILLISECONDS,
         };
+        auto& drops = factoryImpl.tailDrops.findOrCreate(worker.name, [&]() {
+          return kj::HashMap<kj::String, kj::Vector<kj::Rc<uint64_t>>>::Entry{
+            kj::str(worker.name), {}};
+        });
+        while (drops.size() <= key) drops.add(kj::rc<uint64_t>(0));
         return kj::HashMap<uint32_t, kj::Rc<TraceBatcher>>::Entry{key,
           kj::rc<TraceBatcher>(options, factoryImpl.timer, worker.tailBatchTasks,
+              drops[key].addRef(),
               [channel = kj::mv(channel)](kj::Array<kj::Own<Trace>> traces) mutable
                   -> kj::Promise<void> {
           auto metadata = kj::heap<RequestMetadata>(IoChannelFactory::SubrequestMetadata{});
