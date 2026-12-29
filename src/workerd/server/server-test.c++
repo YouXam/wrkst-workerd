@@ -8007,6 +8007,46 @@ kj::String helloWithShutdownDelay(kj::StringPtr delayMs) {
   ))"_kj);
 }
 
+KJ_TEST("Server: the debug port serves while the server drains") {
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2022-08-17",
+    serviceWorkerScript =
+        `addEventListener("fetch", event => {
+        `  event.respondWith(new Response("hello"));
+        `})
+  ))"_kj));
+  test.server.enableDebugPort(kj::str("debug-addr"));
+  test.start();
+
+  // An idle connection drains; one with a request in progress keeps the server draining.
+  auto idle = test.connect("test-addr");
+  idle.httpGet200("/", "hello");
+  auto held = test.connect("test-addr");
+  held.send("GET");
+  test.server.drain();
+  KJ_EXPECT(idle.isEof());
+  KJ_EXPECT(test.connectHangs("test-addr"));
+
+  // The debug port still accepts and answers while the server drains.
+  auto debugConn = test.connect("debug-addr");
+  capnp::TwoPartyClient client(debugConn.getStream());
+  auto debugPort = client.bootstrap().castAs<rpc::WorkerdDebugPort>();
+  auto req = debugPort.getEntrypointRequest();
+  req.setService("hello");
+  auto resp = req.send().wait(test.ws);
+  // Reaching the entrypoint proves the debug port still answers mid-drain.
+  resp.getEntrypoint().startEventRequest().send().wait(test.ws);
+
+  held.send(" / HTTP/1.1\nHost: foo\n\n");
+  held.recv(R"(
+    HTTP/1.1 200 OK
+    Connection: close
+    Content-Length: 5
+    Content-Type: text/plain;charset=UTF-8
+
+    hello)"_blockquote);
+}
+
 KJ_TEST("Server: the shutdown delay serves on after the drain signal, then drains") {
   TestServer test(helloWithShutdownDelay("20000"));
   test.start();

@@ -285,10 +285,14 @@ async fn start(
     if let Some(address) = &options.debug_port {
         let listener = listen::listen(address, 0, factory.loopback()).await?;
         control.listen("debug-port", listener.port()?, None);
-        listeners.push(Box::pin(listen::listen_debug_port(
-            Rc::clone(&context),
-            listener,
-        )));
+        // Not in `listeners`: the debug port keeps serving through the drain, so a
+        // draining process can still take tail deliveries.
+        let context = Rc::clone(&context);
+        factory.spawn_detached(async move {
+            if let Err(error) = listen::listen_debug_port(context, listener).await {
+                tracing::warn!("debug port: {}", error.description());
+            }
+        });
     }
     // The admin channel answers on this loop, as a socket's requests do: a caller that waits on
     // it learns how long the event loop takes to get to it.

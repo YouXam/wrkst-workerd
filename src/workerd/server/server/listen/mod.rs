@@ -689,7 +689,8 @@ pub async fn listen_tcp(
 // Debug port
 
 /// Serves the workerd debug port on `listener`; the factory resolves its requests through the
-/// server. A connection lasts for as long as its client keeps it, so draining drops them all.
+/// server. Connections last as long as their clients keep them, and the port serves until the
+/// server is dropped, drain included.
 pub async fn listen_debug_port(context: Rc<ListenContext>, listener: StreamListener) -> Result<()> {
     let serve = |accepted: Accepted| {
         let context = Rc::clone(&context);
@@ -699,11 +700,18 @@ pub async fn listen_debug_port(context: Rc<ListenContext>, listener: StreamListe
         }
     };
     let what = "debug port connection failed";
-    let serving = accept_loop(&context, what, || listener.accept().map_ok(&serve), || {});
-    let drained = std::pin::pin!(context.drained());
-    match futures::future::select(std::pin::pin!(serving), drained).await {
-        Either::Left((result, _)) => result,
-        Either::Right(_) => Ok(()),
+    let log = |result: Result<()>| {
+        if let Err(e) = result {
+            log_connection_error(what, &e);
+        }
+    };
+    let mut connections = FuturesUnordered::new();
+    loop {
+        let mut accepting = std::pin::pin!(listener.accept().fuse());
+        futures::select_biased! {
+            result = connections.select_next_some() => log(result),
+            accepted = accepting => connections.push(serve(accepted?)),
+        }
     }
 }
 
